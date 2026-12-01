@@ -1,0 +1,24 @@
+# Space Invaders Infinity Gene (XBLA, title 58410A4D) - ReXGlue v0.8.0 recomp manifest
+
+[project]
+name = "siig"
+sdk_version = "0.8.0"
+game_root = "../extracted"
+
+[entrypoint]
+file_path = "../extracted/default.xex"
+out_directory_path = "generated/default"
+includes = []
+# The game's CRT setjmp/longjmp. The Squirrel script compiler uses them for
+# error handling. Without these, setjmp is mis-recompiled (its body after a
+# conditional bnectr gets cut off), returns junk, and every script "fails to
+# compile" -> null string -> infinite fault loop at boot.
+setjmp_address = 0x8247B9E0
+longjmp_address = 0x8247B4A0
+
+[entrypoint.functions]
+0x820F5278 = {}   # tail-branch target codegen couldn't place
+0x8239BE88 = {}   # indirect-call targets found at runtime
+0x82493C90 = {}   #   (audio init failure path)
+0x824E93C0 = {}
+0x824B48D8 = {}   #   (full-licence path)

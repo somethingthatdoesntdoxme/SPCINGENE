@@ -1,0 +1,11 @@
+# Game data and anything derived from it never goes in the repo
+extracted/
+*.xex
+*.7z
+58410A4D/
+siig/generated/default/
+# Build output and fetched dependencies
+deps/
+siig/out/
+SpaceInvadersIG/
+logs/

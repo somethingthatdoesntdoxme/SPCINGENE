@@ -2,6 +2,7 @@
   Space Invaders Infinity Gene - native PC recomp (ReXGlue v0.8.0)
 
   Builds siig.exe from YOUR copy of the XBLA package.
+  Easiest way: double-click "SPCINGENE Builder.bat" - it installs the tools and runs this for you.
 
   Needs (all free):
     - Visual Studio 2022 (or Build Tools) with "Desktop development with C++" + Windows SDK
@@ -10,9 +11,10 @@
     - Git, Python 3.8+         (winget install Git.Git Python.Python.3.12)
 
   Usage (from a normal PowerShell window in this folder):
-    powershell -ExecutionPolicy Bypass -File .\build-windows.ps1 -Package "C:\path\to\665F22ADC71F770733C9752FA0DC8E4E6CC0ABEA58"
+    powershell -ExecutionPolicy Bypass -File .\build-windows.ps1 -Package "C:\path\to\game.7z"
 
-  -Package is the extensionless file inside 58410A4D\000D0000\ from the 7z.
+  -Package can be the XBLA .7z itself, or the extensionless file inside
+  58410A4D\000D0000\ if you've already extracted it.
   First run takes a while (it builds the ReXGlue SDK). Re-runs are quick.
 #>
 param(
@@ -28,27 +30,45 @@ $Game   = Join-Path $Root "extracted"
 $Proj   = Join-Path $Root "siig"
 $SdkInstall = Join-Path $Sdk "out\install\win-amd64"
 
-function Step($m) { Write-Host "`n=== $m ===" -ForegroundColor Cyan }
+function Step($m) { Write-Host "`n=== $m ===" }
 function Need($exe, $hint) {
   if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { throw "$exe not found on PATH. $hint" }
 }
 function Run { param([string]$exe) & $exe @args; if ($LASTEXITCODE -ne 0) { throw "'$exe $args' failed ($LASTEXITCODE)" } }
 
+# Pick up tools installed since this window/app was opened (winget updates the registry, not running processes).
+$env:PATH = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
+
 if (-not (Test-Path $Package)) { throw "Package not found: $Package" }
 New-Item -ItemType Directory -Force $Deps | Out-Null
 
 Step "Checking tools"
-Need git    "Install Git."
-Need python "Install Python 3."
-Need cmake  "Install CMake 3.25+."
-Need ninja  "Install Ninja."
+Need git "Install Git."
 
-# VS developer environment (Windows SDK, linker, D3D12 headers)
+# 'python' can be the Microsoft Store stub, which does nothing. Fall back to the py launcher.
+$Py = $null
+$ErrorActionPreference = "Continue"
+foreach ($cand in @(@("python"), @("py", "-3"))) {
+  if (Get-Command $cand[0] -ErrorAction SilentlyContinue) {
+    $pyArgs = @(); if ($cand.Count -gt 1) { $pyArgs = $cand[1..($cand.Count - 1)] }
+    $v = & $cand[0] @pyArgs --version 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0 -and $v -match "Python 3") { $Py = $cand; break }
+  }
+}
+$ErrorActionPreference = "Stop"
+if (-not $Py) { throw "Python 3 not found. Install it (winget install Python.Python.3.12)." }
+$PyExe = $Py[0]; $PyPre = @(); if ($Py.Count -gt 1) { $PyPre = $Py[1..($Py.Count - 1)] }
+function RunPy { Run $PyExe @PyPre @args }
+
+# VS developer environment (Windows SDK, linker, D3D12 headers). Also provides CMake/Ninja if installed with VS.
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-if (-not (Test-Path $vswhere)) { throw "Visual Studio 2022 not found." }
+if (-not (Test-Path $vswhere)) { throw "Visual Studio 2022 / Build Tools not found." }
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if (-not $vs) { throw "VS 2022 C++ tools not installed." }
+if (-not $vs) { throw "VS 2022 C++ tools not installed (Desktop development with C++)." }
 & (Join-Path $vs "Common7\Tools\Launch-VsDevShell.ps1") -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+
+Need cmake "Install CMake 3.25+."
+Need ninja "Install Ninja."
 
 # LLVM must come before VS's bundled clang
 $llvm = "C:\Program Files\LLVM\bin"
@@ -92,14 +112,25 @@ $Rex = Join-Path $SdkInstall "bin\rexglue.exe"
 
 # ---------------------------------------------------------------- Game files
 if (-not (Test-Path (Join-Path $Game "default.xex"))) {
-  Step "Extracting XBLA package"
+  Step "Extracting game files"
   if (-not (Test-Path $Tools)) { Run git clone --depth 1 https://github.com/sp00nznet/360tools.git $Tools }
-  Run python -m pip install --quiet -r (Join-Path $Tools "requirements.txt")
-  Run python (Join-Path $Tools "tools\extract_stfs.py") $Package $Game
+  RunPy -m pip install --quiet --disable-pip-version-check -r (Join-Path $Tools "requirements.txt") py7zr
+
+  $stfs = $Package
+  if ($Package -match '\.7z$') {
+    $unpack = Join-Path $Deps "package"
+    if (Test-Path $unpack) { Remove-Item $unpack -Recurse -Force }
+    RunPy -c "import py7zr,sys; py7zr.SevenZipFile(sys.argv[1]).extractall(sys.argv[2])" $Package $unpack
+    $hit = Get-ChildItem $unpack -Recurse -File | Where-Object { $_.Directory.Name -eq "000D0000" } | Select-Object -First 1
+    if (-not $hit) { throw "No XBLA package (...\000D0000\...) found inside $Package" }
+    $stfs = $hit.FullName
+  }
+  RunPy (Join-Path $Tools "tools\extract_stfs.py") $stfs $Game
+  if (-not (Test-Path (Join-Path $Game "default.xex"))) { throw "Extraction didn't produce default.xex - is this the right game package?" }
 }
 
 # ---------------------------------------------------------------- Recompile + build
-Step "Recompiling PowerPC -> C++"
+Step "Recompiling PowerPC to C++"
 Push-Location $Proj
 Run $Rex codegen
 
@@ -119,4 +150,5 @@ Get-ChildItem (Join-Path $SdkInstall "bin") -Filter *.dll | Copy-Item -Destinati
 Copy-Item (Join-Path $Root "Play-Controller.bat") $Out -Force
 Copy-Item (Join-Path $Root "Play-Keyboard.bat") $Out -Force
 
-Write-Host "`nDone. Run SpaceInvadersIG\Play-Controller.bat (or Play-Keyboard.bat)." -ForegroundColor Green
+Step "Done"
+Write-Host "Run SpaceInvadersIG\Play-Controller.bat (or Play-Keyboard.bat)."

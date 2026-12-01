@@ -19,19 +19,36 @@ The Windows build uses the same generated code and manifest but hasn't been run 
 
 ## Build on Windows
 
-1. Install the tools: VS 2022 (Desktop C++), LLVM 20+, CMake, Ninja, Git, Python.
-   ```
-   winget install LLVM.LLVM Kitware.CMake Ninja-build.Ninja Git.Git Python.Python.3.12
-   ```
-2. Extract the XBLA 7z somewhere.
-3. In this folder:
-   ```
-   powershell -ExecutionPolicy Bypass -File .\build-windows.ps1 -Package "<path>\58410A4D\000D0000\665F22ADC71F770733C9752FA0DC8E4E6CC0ABEA58"
-   ```
-4. Run `SpaceInvadersIG\Play-Controller.bat` or `Play-Keyboard.bat`.
+### The easy way: SPCINGENE Builder
 
-At the prompts, choose **Continue without connecting** and **Continue without selecting**
-(there's no Xbox LIVE profile, so saves aren't kept yet).
+Double-click **`SPCINGENE Builder.bat`**. It opens a window that:
+
+1. **Checks the build tools:** Git, Python 3, CMake, Ninja, LLVM/Clang 20+ and the VS 2022
+   C++ build tools. Each one gets a tick or a cross, and **Install missing tools** fetches the
+   missing ones with `winget`. Windows will ask for admin rights, and the VS Build Tools can take 10-20 minutes.
+2. **Asks for your game package:** the XBLA `.7z` as downloaded, or the extensionless
+   file from `58410A4D\000D0000\` if you've already unpacked it.
+3. **Builds** with a live log and progress bar. The first build compiles the ReXGlue SDK
+   (30-60 min). After that, rebuilds skip anything already done.
+4. **Play (controller)** / **Play (keyboard)** once it's built.
+
+Logs are saved in `logs\`. If a build fails, fix the cause and press Build again. It carries
+on from where it stopped.
+
+### Command line
+
+```
+winget install LLVM.LLVM Kitware.CMake Ninja-build.Ninja Git.Git Python.Python.3.12
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --wait"
+powershell -ExecutionPolicy Bypass -File .\build-windows.ps1 -Package "<path>\Space Invaders - Infinity Gene (World) (XBLA).7z"
+```
+
+Then run `SpaceInvadersIG\Play-Controller.bat` or `Play-Keyboard.bat`.
+
+### In game
+
+At the prompts, choose **Continue without connecting** and **Continue without selecting**.
+There's no Xbox LIVE profile, so saves aren't kept yet.
 
 Keyboard: Space = A/fire, Shift = B, A/D = move, arrows = d-pad, Esc = Start.
 

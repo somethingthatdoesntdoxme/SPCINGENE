@@ -51,8 +51,17 @@ Then run `SpaceInvadersIG\Play-Controller.bat` or `Play-Keyboard.bat`.
 
 ### In game
 
-At the prompts, choose **Continue without connecting** and **Continue without selecting**.
-There's no Xbox LIVE profile, so saves aren't kept yet.
+Saving is automatic and invisible: press Start and you go straight to the main menu. The
+game creates its save the first time and loads it after that, with no Xbox LIVE, storage or
+"create save data?" prompts. Progress auto-saves like on the 360, to a normal folder:
+
+```
+userdata\B13EBABEBABEBABE\58410A4D\00000001\SPACE_INVADERS_INFINITY_GENE_SAVEDATA\gamedata.bin
+```
+
+Back that folder up to keep your progress, or copy it to another PC or Steam Deck build.
+Prompts that need a real decision (such as "save data may be corrupted") still appear. To get
+the original prompts back, add `--siig_show_boot_prompts=true` to the launch file.
 
 Keyboard: Space = A/fire, Shift = B, A/D = move, arrows = d-pad, Esc = Start.
 
@@ -86,7 +95,15 @@ change:
   installed on first use, with their licence headers, into
   `userdata\0000000000000000\58410A4D\00000002\`. DLC listing also now uses that shared
   folder, matching how DLC is opened.
+- **`0004-overlapped-enumerate-errors`:** saving. An empty async content enumeration completed
+  with a bare "no more files" result, where the 360 returns "function failed" with
+  "no more files" as the extended error. The game read that as a broken storage device, so it
+  never got as far as creating a save and kept asking for a storage device.
 - **`0001-posix-suspended-thread-race`:** Linux/Steam Deck only (see below).
+
+On top of that, `siig/src/save_hooks.cpp` (game-specific) answers the boot flow's
+LIVE/storage/new-save prompts automatically. It hooks the prompt function `sub_82198618` and
+completes each prompt as if the player had picked the sensible option.
 
 The launch files run the game with `--dlc_path=dlc` and `--user_data_root=userdata`, so saves,
 DLC and the shader cache all stay inside this folder.

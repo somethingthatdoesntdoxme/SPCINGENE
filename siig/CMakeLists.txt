@@ -13,6 +13,7 @@ include(generated/rexglue.cmake)
 # Sources
 set(SIIG_SOURCES
     src/main.cpp
+    src/save_hooks.cpp
 )
 
 if(WIN32)

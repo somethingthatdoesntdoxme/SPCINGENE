@@ -1,0 +1,21 @@
+diff --git a/src/kernel/xam/xam_enum.cpp b/src/kernel/xam/xam_enum.cpp
+index b8d4c40..8417d24 100644
+--- a/src/kernel/xam/xam_enum.cpp
++++ b/src/kernel/xam/xam_enum.cpp
+@@ -63,7 +63,15 @@ uint32_t xeXamEnumerate(uint32_t handle, uint32_t flags, mapped_void buffer_ptr,
+     return result;
+   } else if (overlapped_ptr) {
+     assert_true(!items_returned);
+-    REX_KERNEL_STATE()->CompleteOverlappedDeferredEx(run, overlapped_ptr);
++    // Overlapped failures complete as ERROR_FUNCTION_FAILED with the real reason in the
++    // extended error, like XAM does. Titles check XGetOverlappedResult()==ERROR_FUNCTION_FAILED
++    // && XGetOverlappedExtendedError()==ERROR_NO_MORE_FILES to detect an empty enumeration
++    // (e.g. Space Invaders Infinity Gene treats a bare 0x12 as "no storage device").
++    auto run_overlapped = [run](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
++      X_RESULT result = run(extended_error, length);
++      return result == X_ERROR_SUCCESS ? result : X_ERROR_FUNCTION_FAILED;
++    };
++    REX_KERNEL_STATE()->CompleteOverlappedDeferredEx(run_overlapped, overlapped_ptr);
+     return X_ERROR_IO_PENDING;
+   } else {
+     assert_always();

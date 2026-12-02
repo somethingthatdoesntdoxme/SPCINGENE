@@ -11,7 +11,9 @@ code is translated to C++ and compiled.
 
 Boots → loading → title → Xbox LIVE / storage prompts → main menu → game menu →
 stage select → **Stage 0 playable** (formation, enemy fire, player ship, shooting).
-Music/SFX go through XAudio2 → SDL audio.
+Sound effects go through XAudio2 → SDL audio. The **soundtrack** (WMA via the system music
+player) and the **Bonus Stages DLC** work with the SDK patches below. Both were tested on Linux:
+the game requests and loops its BGM, and it mounts all three DLC packs.
 
 The Windows build uses the same generated code and manifest but hasn't been run yet.
 
@@ -28,9 +30,11 @@ Double-click **`SPCINGENE Builder.bat`**. It opens a window that:
    missing ones with `winget`. Windows will ask for admin rights, and the VS Build Tools can take 10-20 minutes.
 2. **Asks for your game package:** the XBLA `.7z` as downloaded, or the extensionless
    file from `58410A4D\000D0000\` if you've already unpacked it.
-3. **Builds** with a live log and progress bar. The first build compiles the ReXGlue SDK
+3. **DLC (optional):** add the Bonus Stages `.7z` files (3-1 to 3-6, 4-1 to 4-6, 5-1 to 5-6).
+   They're copied into `dlc\` and installed into the game the next time it starts.
+4. **Builds** with a live log and progress bar. The first build compiles the ReXGlue SDK
    (30-60 min). After that, rebuilds skip anything already done.
-4. **Play (controller)** / **Play (keyboard)** once it's built.
+5. **Play (controller)** / **Play (keyboard)** once it's built.
 
 Logs are saved in `logs\`. If a build fails, fix the cause and press Build again. It carries
 on from where it stopped.
@@ -40,7 +44,7 @@ on from where it stopped.
 ```
 winget install LLVM.LLVM Kitware.CMake Ninja-build.Ninja Git.Git Python.Python.3.12
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --wait"
-powershell -ExecutionPolicy Bypass -File .\build-windows.ps1 -Package "<path>\Space Invaders - Infinity Gene (World) (XBLA).7z"
+powershell -ExecutionPolicy Bypass -File .\build-windows.ps1 -Package "<path>\Space Invaders - Infinity Gene (World) (XBLA).7z" -Dlc "<dlc1>.7z|<dlc2>.7z|<dlc3>.7z"
 ```
 
 Then run `SpaceInvadersIG\Play-Controller.bat` or `Play-Keyboard.bat`.
@@ -61,11 +65,31 @@ Keyboard: Space = A/fire, Shift = B, A/D = move, arrows = d-pad, Esc = Start.
 - **5 function hints.** One `UnresolvedCall` at codegen, plus four indirect-call targets
   found at runtime ("Call to invalid or unregistered function").
 - **`--license_mask=1`** unlocks the full game instead of the trial.
-- **Linux/Steam Deck only:** `patches/rexglue-posix-suspended-thread-race.patch` fixes
+- **Linux/Steam Deck only:** `patches/sdk/0001-posix-suspended-thread-race.patch` fixes
   a lost-wakeup race in the SDK's POSIX threads. A thread created suspended could miss
   its `ResumeThread`, hanging the loading screen. Windows uses native
   `CREATE_SUSPENDED`, so it isn't affected. On Linux, build the SDK with that patch
   applied, and if you run under PulseAudio set `SDL_AUDIO_DRIVER=pulseaudio`.
+
+## Music and DLC (SDK patches)
+
+The build applies the patches in `patches/sdk/` to the ReXGlue SDK and rebuilds it when they
+change:
+
+- **`0002-xmp-title-playlist-music`:** the soundtrack. The game doesn't play its BGM itself.
+  It registers each WMA track in `Media\BGM` as a playlist for the Xbox's system music player
+  (XMP) and asks the system to play it. The SDK's XMP was a stub that logged "Playlist playback
+  not supported", so there was no music. The patch adds a real player: a small ASF demuxer,
+  FFmpeg's WMA v2 decoder (already in the SDK) and its own SDL audio stream, with pause,
+  resume, stop, next/previous, volume and repeat.
+- **`0003-dlc-path-install`:** a `--dlc_path` option. Marketplace packages found there are
+  installed on first use, with their licence headers, into
+  `userdata\0000000000000000\58410A4D\00000002\`. DLC listing also now uses that shared
+  folder, matching how DLC is opened.
+- **`0001-posix-suspended-thread-race`:** Linux/Steam Deck only (see below).
+
+The launch files run the game with `--dlc_path=dlc` and `--user_data_root=userdata`, so saves,
+DLC and the shader cache all stay inside this folder.
 
 ## If it crashes with "Call to invalid or unregistered function at guest address 0x…"
 

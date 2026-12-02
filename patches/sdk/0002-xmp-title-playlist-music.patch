@@ -1,0 +1,871 @@
+diff --git a/include/rex/audio/music_player.h b/include/rex/audio/music_player.h
+new file mode 100644
+index 0000000..26df53a
+--- /dev/null
++++ b/include/rex/audio/music_player.h
+@@ -0,0 +1,64 @@
++#pragma once
++/**
++ * ReXGlue - background music player for the XMP (system music player) API.
++ *
++ * Xbox 360 titles often don't play their own soundtrack: they hand WMA files to
++ * the dashboard's music player via XMPCreateTitlePlaylist / XMPPlayTitlePlaylist.
++ * This class does that job on the host: it demuxes ASF/WMA (v1/v2) and decodes it
++ * with FFmpeg, then streams the PCM to its own SDL audio stream.
++ */
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++struct SDL_AudioStream;
++
++namespace rex::audio {
++
++class MusicPlayer {
++ public:
++  // Called on the player thread when a track finishes. Return the next file's
++  // bytes to keep going, or an empty vector to stop.
++  using NextTrackFn = std::function<std::vector<uint8_t>()>;
++  // Called on the player thread once playback has finished for good (not on Stop()).
++  using FinishedFn = std::function<void()>;
++
++  MusicPlayer();
++  ~MusicPlayer();
++  MusicPlayer(const MusicPlayer&) = delete;
++  MusicPlayer& operator=(const MusicPlayer&) = delete;
++
++  // Replaces whatever is playing. Returns false if the file can't be parsed.
++  bool Play(std::vector<uint8_t> file_data, NextTrackFn next, FinishedFn finished);
++  void Stop();
++  void Pause();
++  void Resume();
++  void SetVolume(float volume);  // 0..1 linear
++
++  // Parse-only check, for diagnostics/tests.
++  static bool Probe(const std::vector<uint8_t>& file_data, uint32_t* sample_rate,
++                    uint32_t* channels, uint32_t* block_count);
++
++ private:
++  void ThreadMain(std::vector<uint8_t> first, NextTrackFn next, FinishedFn finished);
++  bool PlayTrack(const std::vector<uint8_t>& data);  // returns false if stopped early
++  void WaitWhilePaused();
++  void DrainOutput();
++
++  std::thread thread_;
++  std::atomic<bool> stop_{false};
++  std::atomic<bool> paused_{false};
++  std::atomic<float> volume_{1.0f};
++  std::mutex mutex_;  // guards stream_ and pause wakeups
++  std::condition_variable cv_;
++  SDL_AudioStream* stream_ = nullptr;
++  uint32_t stream_rate_ = 0;
++  uint32_t stream_channels_ = 0;
++};
++
++}  // namespace rex::audio
+diff --git a/include/rex/kernel/xam/apps/xmp_app.h b/include/rex/kernel/xam/apps/xmp_app.h
+index d939d62..4dfb551 100644
+--- a/include/rex/kernel/xam/apps/xmp_app.h
++++ b/include/rex/kernel/xam/apps/xmp_app.h
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -19,6 +20,10 @@
+ #include <rex/system/xam/app_manager.h>
+ #include <rex/thread/mutex.h>
+ 
++namespace rex::audio {
++class MusicPlayer;
++}
++
+ namespace rex {
+ namespace kernel {
+ namespace xam {
+@@ -71,6 +76,7 @@ class XmpApp : public system::xam::App {
+   };
+ 
+   explicit XmpApp(system::KernelState* kernel_state);
++  ~XmpApp() override;
+ 
+   X_HRESULT XMPGetStatus(uint32_t status_ptr);
+ 
+@@ -95,6 +101,13 @@ class XmpApp : public system::xam::App {
+   static const uint32_t kMsgPlaybackControllerChanged = 0x0A000003;
+ 
+   void OnStateChanged();
++  // Host playback of title playlists (WMA soundtrack files).
++  std::vector<uint8_t> LoadSong(const Song& song);
++  void StartPlayback(int song_index);
++  int NextSongIndex(int from, bool* wrapped);
++
++  std::unique_ptr<rex::audio::MusicPlayer> player_;
++  std::mutex play_mutex_;  // guards active_playlist_/active_song_index_ vs the player thread
+ 
+   State state_;
+   PlaybackClient playback_client_;
+diff --git a/src/audio/CMakeLists.txt b/src/audio/CMakeLists.txt
+index 6300cf2..d8a00a1 100644
+--- a/src/audio/CMakeLists.txt
++++ b/src/audio/CMakeLists.txt
+@@ -8,6 +8,7 @@ add_library(rexaudio OBJECT
+     xma_context.cpp
+     xma_decoder.cpp
+     xma_register_file.cpp
++    music_player.cpp
+     # NOP backend (always available)
+     nop/nop_audio_system.cpp
+     # SDL backend
+diff --git a/src/audio/music_player.cpp b/src/audio/music_player.cpp
+new file mode 100644
+index 0000000..779c13b
+--- /dev/null
++++ b/src/audio/music_player.cpp
+@@ -0,0 +1,495 @@
++/**
++ * ReXGlue - background music player for the XMP API (ASF/WMA via FFmpeg + SDL3).
++ * See include/rex/audio/music_player.h.
++ */
++
++#include <rex/audio/music_player.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++#include <optional>
++
++#include <SDL3/SDL.h>
++
++#include <rex/logging.h>
++
++extern "C" {
++#if REX_COMPILER_MSVC
++#pragma warning(push)
++#pragma warning(disable : 4101 4244 5033)
++#endif
++#include "libavcodec/avcodec.h"
++#include "libavutil/channel_layout.h"
++#include "libavutil/error.h"
++#if REX_COMPILER_MSVC
++#pragma warning(pop)
++#endif
++}  // extern "C"
++
++namespace rex::audio {
++
++namespace {
++
++// ------------------------------------------------------------------ ASF demux
++// Minimal ASF reader: enough for title soundtrack WMA files (one audio stream,
++// fixed-size packets, no audio-spread scrambling).
++
++constexpr uint8_t kGuidHeader[16] = {0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
++                                     0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C};
++constexpr uint8_t kGuidFileProps[16] = {0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11,
++                                        0x8E, 0xE4, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65};
++constexpr uint8_t kGuidStreamProps[16] = {0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11,
++                                          0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65};
++constexpr uint8_t kGuidAudioMedia[16] = {0x40, 0x9E, 0x69, 0xF8, 0x4D, 0x5B, 0xCF, 0x11,
++                                         0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B};
++constexpr uint8_t kGuidData[16] = {0x36, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
++                                   0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C};
++
++struct AsfInfo {
++  uint32_t packet_size = 0;
++  uint64_t packet_count = 0;
++  size_t data_offset = 0;
++  uint32_t stream_number = 0;
++  uint16_t format_tag = 0;
++  uint16_t channels = 0;
++  uint32_t sample_rate = 0;
++  uint32_t bytes_per_sec = 0;
++  uint16_t block_align = 0;
++  uint16_t bits = 0;
++  std::vector<uint8_t> extradata;
++};
++
++class Reader {
++ public:
++  Reader(const std::vector<uint8_t>& d) : d_(d) {}
++  bool has(size_t p, size_t n) const { return p <= d_.size() && n <= d_.size() - p; }
++  uint8_t u8(size_t p) const { return d_[p]; }
++  uint16_t u16(size_t p) const { return uint16_t(d_[p] | (d_[p + 1] << 8)); }
++  uint32_t u32(size_t p) const { return uint32_t(u16(p)) | (uint32_t(u16(p + 2)) << 16); }
++  uint64_t u64(size_t p) const { return uint64_t(u32(p)) | (uint64_t(u32(p + 4)) << 32); }
++  bool guid(size_t p, const uint8_t (&g)[16]) const {
++    return has(p, 16) && std::memcmp(&d_[p], g, 16) == 0;
++  }
++  // ASF "length type" field: 0 = absent, 1 = byte, 2 = word, 3 = dword.
++  bool typed(size_t& p, uint32_t type, uint32_t& out) const {
++    static const size_t sizes[4] = {0, 1, 2, 4};
++    size_t n = sizes[type & 3];
++    if (!has(p, n)) return false;
++    out = n == 0 ? 0 : n == 1 ? u8(p) : n == 2 ? u16(p) : u32(p);
++    p += n;
++    return true;
++  }
++  const uint8_t* ptr(size_t p) const { return &d_[p]; }
++  size_t size() const { return d_.size(); }
++
++ private:
++  const std::vector<uint8_t>& d_;
++};
++
++bool ParseAsfHeader(const std::vector<uint8_t>& data, AsfInfo& info) {
++  Reader r(data);
++  if (!r.guid(0, kGuidHeader) || !r.has(0, 30)) return false;
++  uint64_t header_size = r.u64(16);
++  uint32_t object_count = r.u32(24);
++  size_t p = 30;
++  for (uint32_t i = 0; i < object_count; ++i) {
++    if (!r.has(p, 24)) return false;
++    uint64_t obj_size = r.u64(p + 16);
++    if (obj_size < 24 || !r.has(p, obj_size)) return false;
++    if (r.guid(p, kGuidFileProps) && obj_size >= 104) {
++      info.packet_size = r.u32(p + 92);  // minimum data packet size (== max for audio)
++    } else if (r.guid(p, kGuidStreamProps) && obj_size >= 78 + 18 &&
++               r.guid(p + 24, kGuidAudioMedia) && info.stream_number == 0) {
++      uint32_t tsd_len = r.u32(p + 64);
++      uint32_t ecd_len = r.u32(p + 68);
++      info.stream_number = r.u16(p + 72) & 0x7F;
++      size_t w = p + 78;
++      info.format_tag = r.u16(w + 0);
++      info.channels = r.u16(w + 2);
++      info.sample_rate = r.u32(w + 4);
++      info.bytes_per_sec = r.u32(w + 8);
++      info.block_align = r.u16(w + 12);
++      info.bits = r.u16(w + 14);
++      uint16_t cb = tsd_len >= 18 ? r.u16(w + 16) : 0;
++      if (cb && r.has(w + 18, cb) && 18u + cb <= tsd_len) {
++        info.extradata.assign(r.ptr(w + 18), r.ptr(w + 18) + cb);
++      }
++      size_t ecd = w + tsd_len;
++      if (ecd_len && r.has(ecd, 1) && r.u8(ecd) > 1) {
++        REXAPU_WARN("MusicPlayer: ASF audio spread (span {}) not supported", r.u8(ecd));
++        return false;
++      }
++    }
++    p += size_t(obj_size);
++  }
++  p = size_t(header_size);
++  if (!r.guid(p, kGuidData) || !r.has(p, 50)) return false;
++  info.packet_count = r.u64(p + 40);
++  info.data_offset = p + 50;
++  return info.packet_size && info.stream_number && info.channels && info.sample_rate &&
++         info.block_align;
++}
++
++// Walks data packets and hands back whole media objects (compressed audio blocks).
++class AsfObjectReader {
++ public:
++  AsfObjectReader(const std::vector<uint8_t>& data, const AsfInfo& info)
++      : data_(data), info_(info), r_(data) {}
++
++  // Returns false at end of stream (or on a malformed packet).
++  bool Next(std::vector<uint8_t>& out) {
++    while (true) {
++      if (!pending_.empty()) {
++        out = std::move(pending_.front());
++        pending_.erase(pending_.begin());
++        return true;
++      }
++      if (packet_ >= info_.packet_count) return false;
++      size_t base = info_.data_offset + size_t(packet_++) * info_.packet_size;
++      if (!r_.has(base, info_.packet_size)) return false;
++      if (!ParsePacket(base)) return false;
++    }
++  }
++  void Rewind() {
++    packet_ = 0;
++    pending_.clear();
++    partial_.clear();
++    partial_size_ = 0;
++  }
++
++ private:
++  bool ParsePacket(size_t base) {
++    size_t q = base;
++    uint8_t b = r_.u8(q);
++    if (b & 0x80) q += 1 + (b & 0x0F);  // error correction data
++    if (!r_.has(q, 2)) return false;
++    uint8_t length_flags = r_.u8(q);
++    uint8_t prop_flags = r_.u8(q + 1);
++    q += 2;
++    uint32_t packet_len = 0, sequence = 0, padding = 0;
++    if (!r_.typed(q, length_flags >> 5, packet_len) ||
++        !r_.typed(q, length_flags >> 1, sequence) || !r_.typed(q, length_flags >> 3, padding)) {
++      return false;
++    }
++    q += 6;  // send time + duration
++    if (packet_len == 0 || packet_len > info_.packet_size) packet_len = info_.packet_size;
++    size_t end = base + packet_len;
++
++    bool multiple = length_flags & 1;
++    uint32_t payload_count = 1, payload_len_type = 0;
++    if (multiple) {
++      if (!r_.has(q, 1)) return false;
++      payload_count = r_.u8(q) & 0x3F;
++      payload_len_type = r_.u8(q) >> 6;
++      q += 1;
++    }
++    for (uint32_t i = 0; i < payload_count; ++i) {
++      if (!r_.has(q, 1)) return false;
++      uint32_t stream = r_.u8(q) & 0x7F;
++      q += 1;
++      uint32_t object_number = 0, offset = 0, rep_len = 0;
++      if (!r_.typed(q, prop_flags >> 4, object_number) || !r_.typed(q, prop_flags >> 2, offset) ||
++          !r_.typed(q, prop_flags, rep_len) || !r_.has(q, rep_len)) {
++        return false;
++      }
++      size_t rep = q;
++      q += rep_len;
++      uint32_t len = 0;
++      if (multiple) {
++        if (!r_.typed(q, payload_len_type, len)) return false;
++      } else {
++        if (end < q + padding) return false;
++        len = uint32_t(end - q - padding);
++      }
++      if (!r_.has(q, len)) return false;
++      size_t payload = q;
++      q += len;
++      if (stream != info_.stream_number) continue;
++
++      if (rep_len == 1) {
++        // Compressed payload: one presentation-time delta byte (in rep data), then
++        // sub-payloads of [size byte][object bytes].
++        size_t s = payload, e = payload + len;
++        while (s < e) {
++          uint32_t n = r_.u8(s);
++          if (s + 1 + n > e) break;
++          pending_.emplace_back(r_.ptr(s + 1), r_.ptr(s + 1 + n));
++          s += 1 + n;
++        }
++        continue;
++      }
++      uint32_t object_size = rep_len >= 4 ? r_.u32(rep) : len;
++      if (offset == 0) {
++        partial_.clear();
++        partial_size_ = object_size;
++      } else if (partial_.size() != offset) {
++        partial_.clear();  // lost a fragment; drop this object
++        partial_size_ = 0;
++        continue;
++      }
++      if (!partial_size_) continue;
++      partial_.insert(partial_.end(), r_.ptr(payload), r_.ptr(payload) + len);
++      if (partial_.size() >= partial_size_) {
++        partial_.resize(partial_size_);
++        pending_.push_back(std::move(partial_));
++        partial_.clear();
++        partial_size_ = 0;
++      }
++    }
++    return true;
++  }
++
++  const std::vector<uint8_t>& data_;
++  const AsfInfo& info_;
++  Reader r_;
++  uint64_t packet_ = 0;
++  std::vector<std::vector<uint8_t>> pending_;
++  std::vector<uint8_t> partial_;
++  uint32_t partial_size_ = 0;
++};
++
++AVCodecID CodecForTag(uint16_t tag) {
++  switch (tag) {
++    case 0x0160: return AV_CODEC_ID_WMAV1;
++    case 0x0161: return AV_CODEC_ID_WMAV2;
++    case 0x0162: return AV_CODEC_ID_WMAPRO;
++    case 0x0055: return AV_CODEC_ID_MP3;
++    default: return AV_CODEC_ID_NONE;
++  }
++}
++
++}  // namespace
++
++// ------------------------------------------------------------------ player
++
++MusicPlayer::MusicPlayer() = default;
++
++MusicPlayer::~MusicPlayer() {
++  Stop();
++  if (stream_) {
++    SDL_DestroyAudioStream(stream_);
++    stream_ = nullptr;
++  }
++}
++
++bool MusicPlayer::Probe(const std::vector<uint8_t>& file_data, uint32_t* sample_rate,
++                        uint32_t* channels, uint32_t* block_count) {
++  AsfInfo info;
++  if (!ParseAsfHeader(file_data, info)) return false;
++  AsfObjectReader reader(file_data, info);
++  std::vector<uint8_t> obj;
++  uint32_t blocks = 0;
++  while (reader.Next(obj)) blocks += uint32_t(obj.size() / info.block_align);
++  if (sample_rate) *sample_rate = info.sample_rate;
++  if (channels) *channels = info.channels;
++  if (block_count) *block_count = blocks;
++  return CodecForTag(info.format_tag) != AV_CODEC_ID_NONE && blocks > 0;
++}
++
++bool MusicPlayer::Play(std::vector<uint8_t> file_data, NextTrackFn next, FinishedFn finished) {
++  Stop();
++  AsfInfo probe;
++  if (!ParseAsfHeader(file_data, probe)) {
++    REXAPU_ERROR("MusicPlayer: not a playable ASF/WMA file ({} bytes)", file_data.size());
++    return false;
++  }
++  stop_ = false;
++  paused_ = false;
++  thread_ = std::thread(&MusicPlayer::ThreadMain, this, std::move(file_data), std::move(next),
++                        std::move(finished));
++  return true;
++}
++
++void MusicPlayer::Stop() {
++  {
++    std::lock_guard<std::mutex> lock(mutex_);  // so a paused thread can't miss the wakeup
++    stop_ = true;
++  }
++  cv_.notify_all();
++  if (thread_.joinable()) thread_.join();
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (stream_) SDL_ClearAudioStream(stream_);
++}
++
++void MusicPlayer::Pause() {
++  paused_ = true;
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (stream_) SDL_PauseAudioStreamDevice(stream_);
++}
++
++void MusicPlayer::Resume() {
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    paused_ = false;
++    if (stream_) SDL_ResumeAudioStreamDevice(stream_);
++  }
++  cv_.notify_all();
++}
++
++void MusicPlayer::SetVolume(float volume) {
++  volume_ = std::clamp(volume, 0.0f, 1.0f);
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (stream_) SDL_SetAudioStreamGain(stream_, volume_);
++}
++
++void MusicPlayer::WaitWhilePaused() {
++  std::unique_lock<std::mutex> lock(mutex_);
++  cv_.wait(lock, [this] { return !paused_ || stop_; });
++}
++
++void MusicPlayer::ThreadMain(std::vector<uint8_t> track, NextTrackFn next, FinishedFn finished) {
++  SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);
++  while (!stop_) {
++    if (!PlayTrack(track) || stop_) return;  // stopped (or replaced) - no "finished"
++    track = next ? next() : std::vector<uint8_t>{};
++    if (track.empty()) break;
++  }
++  DrainOutput();
++  if (!stop_ && finished) finished();
++}
++
++bool MusicPlayer::PlayTrack(const std::vector<uint8_t>& data) {
++  AsfInfo info;
++  if (!ParseAsfHeader(data, info)) {
++    REXAPU_ERROR("MusicPlayer: failed to parse track");
++    return true;  // skip it, carry on with the playlist
++  }
++  const AVCodec* codec = avcodec_find_decoder(CodecForTag(info.format_tag));
++  if (!codec) {
++    REXAPU_ERROR("MusicPlayer: no decoder for format tag {:04X}", info.format_tag);
++    return true;
++  }
++  AVCodecContext* ctx = avcodec_alloc_context3(codec);
++  AVPacket* pkt = av_packet_alloc();
++  AVFrame* frame = av_frame_alloc();
++  auto cleanup = [&] {
++    av_frame_free(&frame);
++    av_packet_free(&pkt);
++    avcodec_free_context(&ctx);
++  };
++  ctx->sample_rate = int(info.sample_rate);
++  ctx->channels = info.channels;  // this FFmpeg fork predates AVChannelLayout
++  ctx->channel_layout = uint64_t(av_get_default_channel_layout(info.channels));
++  ctx->bit_rate = int64_t(info.bytes_per_sec) * 8;
++  ctx->block_align = info.block_align;
++  ctx->bits_per_coded_sample = info.bits;
++  if (!info.extradata.empty()) {
++    ctx->extradata = static_cast<uint8_t*>(
++        av_mallocz(info.extradata.size() + AV_INPUT_BUFFER_PADDING_SIZE));
++    std::memcpy(ctx->extradata, info.extradata.data(), info.extradata.size());
++    ctx->extradata_size = int(info.extradata.size());
++  }
++  if (avcodec_open2(ctx, codec, nullptr) < 0) {
++    REXAPU_ERROR("MusicPlayer: avcodec_open2 failed");
++    cleanup();
++    return true;
++  }
++
++  // (Re)create the output stream if the format changed.
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!stream_ || stream_rate_ != info.sample_rate || stream_channels_ != info.channels) {
++      if (stream_) SDL_DestroyAudioStream(stream_);
++      if (!SDL_WasInit(SDL_INIT_AUDIO)) SDL_InitSubSystem(SDL_INIT_AUDIO);
++      SDL_AudioSpec spec{SDL_AUDIO_F32, int(info.channels), int(info.sample_rate)};
++      stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr,
++                                          nullptr);
++      if (!stream_) {
++        REXAPU_ERROR("MusicPlayer: SDL_OpenAudioDeviceStream failed: {}", SDL_GetError());
++        cleanup();
++        return false;
++      }
++      stream_rate_ = info.sample_rate;
++      stream_channels_ = info.channels;
++    }
++    SDL_SetAudioStreamGain(stream_, volume_);
++    if (!paused_) SDL_ResumeAudioStreamDevice(stream_);
++  }
++  REXAPU_INFO("MusicPlayer: playing WMA {} Hz x{} ({} bytes)", info.sample_rate, info.channels,
++              data.size());
++
++  const int bytes_per_sec = int(info.sample_rate * info.channels * sizeof(float));
++  const int high_water = bytes_per_sec;  // keep ~1 s queued (WMA blocks are ~340 ms each)
++  std::vector<float> interleaved;
++  AsfObjectReader reader(data, info);
++  std::vector<uint8_t> obj;
++
++  auto drain_frames = [&]() {
++    while (avcodec_receive_frame(ctx, frame) == 0) {
++      const int ch = frame->channels;
++      const int n = frame->nb_samples;
++      interleaved.resize(size_t(n) * ch);
++      if (frame->format == AV_SAMPLE_FMT_FLTP) {
++        for (int c = 0; c < ch; ++c) {
++          const float* src = reinterpret_cast<const float*>(frame->extended_data[c]);
++          for (int i = 0; i < n; ++i) interleaved[size_t(i) * ch + c] = src[i];
++        }
++      } else if (frame->format == AV_SAMPLE_FMT_FLT) {
++        std::memcpy(interleaved.data(), frame->data[0], interleaved.size() * sizeof(float));
++      } else if (frame->format == AV_SAMPLE_FMT_S16P) {
++        for (int c = 0; c < ch; ++c) {
++          const int16_t* src = reinterpret_cast<const int16_t*>(frame->extended_data[c]);
++          for (int i = 0; i < n; ++i) interleaved[size_t(i) * ch + c] = src[i] / 32768.0f;
++        }
++      } else if (frame->format == AV_SAMPLE_FMT_S16) {
++        const int16_t* src = reinterpret_cast<const int16_t*>(frame->data[0]);
++        for (size_t i = 0; i < interleaved.size(); ++i) interleaved[i] = src[i] / 32768.0f;
++      } else {
++        continue;
++      }
++      std::lock_guard<std::mutex> lock(mutex_);
++      SDL_PutAudioStreamData(stream_, interleaved.data(), int(interleaved.size() * sizeof(float)));
++    }
++  };
++
++  while (!stop_ && reader.Next(obj)) {
++    // Feed one codec block at a time (WMA "superframes" are block_align bytes).
++    for (size_t off = 0; off + info.block_align <= obj.size() && !stop_;
++         off += info.block_align) {
++      WaitWhilePaused();
++      // Throttle: decode just ahead of playback.
++      while (!stop_) {
++        int queued;
++        {
++          std::lock_guard<std::mutex> lock(mutex_);
++          queued = SDL_GetAudioStreamQueued(stream_);
++        }
++        if (queued < high_water) break;
++        std::this_thread::sleep_for(std::chrono::milliseconds(15));
++        if (paused_) WaitWhilePaused();
++      }
++      if (stop_) break;
++      av_packet_unref(pkt);
++      if (av_new_packet(pkt, info.block_align) < 0) break;
++      std::memcpy(pkt->data, obj.data() + off, info.block_align);
++      if (avcodec_send_packet(ctx, pkt) < 0) {
++        continue;  // corrupt block - skip
++      }
++      drain_frames();
++    }
++  }
++  if (!stop_) {
++    avcodec_send_packet(ctx, nullptr);
++    drain_frames();
++  }
++  cleanup();
++  return !stop_;
++}
++
++// Waits until everything queued has been played (used once the playlist is done, so
++// looping/next tracks follow on without a gap).
++void MusicPlayer::DrainOutput() {
++  while (!stop_) {
++    int queued;
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      queued = stream_ ? SDL_GetAudioStreamQueued(stream_) : 0;
++    }
++    if (queued <= 0) break;
++    std::this_thread::sleep_for(std::chrono::milliseconds(15));
++    if (paused_) WaitWhilePaused();
++  }
++}
++
++}  // namespace rex::audio
+diff --git a/src/kernel/xam/apps/xmp_app.cpp b/src/kernel/xam/apps/xmp_app.cpp
+index a5e9088..9d98aab 100644
+--- a/src/kernel/xam/apps/xmp_app.cpp
++++ b/src/kernel/xam/apps/xmp_app.cpp
+@@ -10,6 +10,14 @@
+  */
+ 
+ #include <rex/kernel/xam/apps/xmp_app.h>
++
++#include <random>
++
++#include <rex/audio/music_player.h>
++#include <rex/filesystem.h>
++#include <rex/filesystem/entry.h>
++#include <rex/filesystem/file.h>
++#include <rex/filesystem/vfs.h>
+ #include <rex/logging.h>
+ #include <rex/system/xthread.h>
+ #include <rex/thread.h>
+@@ -24,6 +32,7 @@ using namespace rex::system;
+ 
+ XmpApp::XmpApp(KernelState* kernel_state)
+     : App(kernel_state, 0xFA),
++      player_(std::make_unique<rex::audio::MusicPlayer>()),
+       state_(State::kIdle),
+       playback_client_(PlaybackClient::kTitle),
+       playback_mode_(PlaybackMode::kUnknown),
+@@ -35,6 +44,85 @@ XmpApp::XmpApp(KernelState* kernel_state)
+       next_playlist_handle_(1),
+       next_song_handle_(1) {}
+ 
++XmpApp::~XmpApp() {
++  if (player_) player_->Stop();
++}
++
++// Reads a playlist song (e.g. "game:\\Media\\BGM\\x.wma") through the guest VFS.
++std::vector<uint8_t> XmpApp::LoadSong(const Song& song) {
++  std::string path = rex::string::to_utf8(song.file_path);
++  auto entry = kernel_state_->file_system()->ResolvePath(path);
++  if (!entry) {
++    REXKRNL_ERROR("XMP: song file not found: {}", path);
++    return {};
++  }
++  std::vector<uint8_t> data(entry->size());
++  rex::filesystem::File* file = nullptr;
++  if (XFAILED(entry->Open(rex::filesystem::FileAccess::kFileReadData, &file)) || !file) {
++    REXKRNL_ERROR("XMP: can't open song file: {}", path);
++    return {};
++  }
++  size_t read = 0;
++  X_STATUS status = file->ReadSync(std::span<uint8_t>(data), 0, &read);
++  file->Destroy();
++  if (XFAILED(status)) {
++    REXKRNL_ERROR("XMP: can't read song file: {}", path);
++    return {};
++  }
++  data.resize(read);
++  REXKRNL_INFO("XMP: playing {} ({} bytes)", path, read);
++  return data;
++}
++
++// Caller holds play_mutex_. Repeat mode 1 = XMP_REPEATMODE_NOREPEAT, anything else loops
++// the playlist; playback mode 1 = shuffle.
++int XmpApp::NextSongIndex(int from, bool* wrapped) {
++  int count = static_cast<int>(active_playlist_->songs.size());
++  *wrapped = false;
++  if (count <= 1) {
++    *wrapped = true;
++    return 0;
++  }
++  if (static_cast<uint32_t>(playback_mode_) == 1) {
++    static std::mt19937 rng{std::random_device{}()};
++    int pick = std::uniform_int_distribution<int>(0, count - 2)(rng);
++    return pick >= from ? pick + 1 : pick;
++  }
++  int next = from + 1;
++  if (next >= count) {
++    *wrapped = true;
++    next = 0;
++  }
++  return next;
++}
++
++void XmpApp::StartPlayback(int song_index) {
++  std::vector<uint8_t> data;
++  {
++    std::lock_guard<std::mutex> lock(play_mutex_);
++    if (!active_playlist_ || active_playlist_->songs.empty()) return;
++    active_song_index_ = song_index;
++    data = LoadSong(*active_playlist_->songs[song_index]);
++  }
++  auto next = [this]() -> std::vector<uint8_t> {
++    std::lock_guard<std::mutex> lock(play_mutex_);
++    if (!active_playlist_ || active_playlist_->songs.empty()) return {};
++    bool wrapped = false;
++    int index = NextSongIndex(active_song_index_, &wrapped);
++    if (wrapped && static_cast<uint32_t>(repeat_mode_) == 1) return {};
++    active_song_index_ = index;
++    return LoadSong(*active_playlist_->songs[index]);
++  };
++  auto finished = [this]() {
++    state_ = State::kIdle;
++    OnStateChanged();
++  };
++  player_->SetVolume(volume_);
++  if (data.empty() || !player_->Play(std::move(data), next, finished)) {
++    REXKRNL_WARN("XMP: couldn't start song {} - playlist continues silently", song_index);
++  }
++}
++
+ X_HRESULT XmpApp::XMPGetStatus(uint32_t state_ptr) {
+   if (!XThread::GetCurrentThread()->main_thread()) {
+     // Some stupid games will hammer this on a thread - induce a delay
+@@ -101,17 +189,24 @@ X_HRESULT XmpApp::XMPCreateTitlePlaylist(uint32_t songs_ptr, uint32_t song_count
+ 
+ X_HRESULT XmpApp::XMPDeleteTitlePlaylist(uint32_t playlist_handle) {
+   REXKRNL_DEBUG("XMPDeleteTitlePlaylist({:08X})", playlist_handle);
+-  auto global_lock = global_critical_region_.Acquire();
+-  auto it = playlists_.find(playlist_handle);
+-  if (it == playlists_.end()) {
+-    REXKRNL_ERROR("Playlist {:08X} not found", playlist_handle);
+-    return X_E_NOTFOUND;
++  Playlist* playlist = nullptr;
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    auto it = playlists_.find(playlist_handle);
++    if (it == playlists_.end()) {
++      REXKRNL_ERROR("Playlist {:08X} not found", playlist_handle);
++      return X_E_NOTFOUND;
++    }
++    playlist = it->second;
+   }
+-  auto playlist = it->second;
++  // Stop outside the global lock: it joins the player thread, which may need it.
+   if (playlist == active_playlist_) {
+     XMPStop(0);
+   }
+-  playlists_.erase(it);
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    playlists_.erase(playlist_handle);
++  }
+   delete playlist;
+   return X_E_SUCCESS;
+ }
+@@ -134,11 +229,18 @@ X_HRESULT XmpApp::XMPPlayTitlePlaylist(uint32_t playlist_handle, uint32_t song_h
+     return X_E_SUCCESS;
+   }
+ 
+-  // Start playlist?
+-  REXKRNL_WARN("Playlist playback not supported");
+-  active_playlist_ = playlist;
+-  active_song_index_ = 0;
++  player_->Stop();
++  int start = 0;
++  for (size_t i = 0; i < playlist->songs.size(); ++i) {
++    if (song_handle && playlist->songs[i]->handle == song_handle) start = static_cast<int>(i);
++  }
++  {
++    std::lock_guard<std::mutex> lock(play_mutex_);
++    active_playlist_ = playlist;
++    active_song_index_ = start;
++  }
+   state_ = State::kPlaying;
++  StartPlayback(start);
+   OnStateChanged();
+   kernel_state_->BroadcastNotification(kMsgPlaybackBehaviorChanged, 1);
+   return X_E_SUCCESS;
+@@ -148,6 +250,7 @@ X_HRESULT XmpApp::XMPContinue() {
+   REXKRNL_DEBUG("XMPContinue()");
+   if (state_ == State::kPaused) {
+     state_ = State::kPlaying;
++    player_->Resume();
+   }
+   OnStateChanged();
+   return X_E_SUCCESS;
+@@ -156,8 +259,12 @@ X_HRESULT XmpApp::XMPContinue() {
+ X_HRESULT XmpApp::XMPStop(uint32_t unk) {
+   assert_zero(unk);
+   REXKRNL_DEBUG("XMPStop({:08X})", unk);
+-  active_playlist_ = nullptr;  // ?
+-  active_song_index_ = 0;
++  player_->Stop();
++  {
++    std::lock_guard<std::mutex> lock(play_mutex_);
++    active_playlist_ = nullptr;
++    active_song_index_ = 0;
++  }
+   state_ = State::kIdle;
+   OnStateChanged();
+   return X_E_SUCCESS;
+@@ -167,6 +274,7 @@ X_HRESULT XmpApp::XMPPause() {
+   REXKRNL_DEBUG("XMPPause()");
+   if (state_ == State::kPlaying) {
+     state_ = State::kPaused;
++    player_->Pause();
+   }
+   OnStateChanged();
+   return X_E_SUCCESS;
+@@ -178,7 +286,9 @@ X_HRESULT XmpApp::XMPNext() {
+     return X_E_NOTFOUND;
+   }
+   state_ = State::kPlaying;
+-  active_song_index_ = (active_song_index_ + 1) % active_playlist_->songs.size();
++  int next = (active_song_index_ + 1) % static_cast<int>(active_playlist_->songs.size());
++  player_->Stop();
++  StartPlayback(next);
+   OnStateChanged();
+   return X_E_SUCCESS;
+ }
+@@ -189,11 +299,10 @@ X_HRESULT XmpApp::XMPPrevious() {
+     return X_E_NOTFOUND;
+   }
+   state_ = State::kPlaying;
+-  if (!active_song_index_) {
+-    active_song_index_ = static_cast<int>(active_playlist_->songs.size()) - 1;
+-  } else {
+-    --active_song_index_;
+-  }
++  int prev = active_song_index_ ? active_song_index_ - 1
++                                : static_cast<int>(active_playlist_->songs.size()) - 1;
++  player_->Stop();
++  StartPlayback(prev);
+   OnStateChanged();
+   return X_E_SUCCESS;
+ }
+@@ -298,6 +407,7 @@ X_HRESULT XmpApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+       assert_true(args->xmp_client == 0x00000002);
+       REXKRNL_DEBUG("XMPSetVolume({:g})", float(args->value));
+       volume_ = args->value;
++      player_->SetVolume(volume_);
+       return X_E_SUCCESS;
+     }
+     case 0x0007000D: {
+@@ -405,6 +515,8 @@ X_HRESULT XmpApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+       assert_true(args->xmp_client == 0x00000002);
+       REXKRNL_DEBUG("XMPGetPlaybackController({:08X}, {:08X}, {:08X})", uint32_t(args->xmp_client),
+                     uint32_t(args->controller_ptr), uint32_t(args->locked_ptr));
++      // 0 = the title has playback control (XMPTitleHasPlaybackControl returns TRUE only for
++      // controller == 0 && !locked). Keep it 0: there's no dashboard music player here.
+       memory::store_and_swap<uint32_t>(memory_->TranslateVirtual(args->controller_ptr), 0);
+       memory::store_and_swap<uint32_t>(memory_->TranslateVirtual(args->locked_ptr), 0);
+ 

@@ -19,6 +19,7 @@
 #>
 param(
   [Parameter(Mandatory = $true)][string]$Package,
+  [string[]]$Dlc = @(),          # DLC .7z files, package files or folders (optional)
   [string]$SdkTag = "v0.8.0"
 )
 $ErrorActionPreference = "Stop"
@@ -29,6 +30,9 @@ $Tools  = Join-Path $Deps "360tools"
 $Game   = Join-Path $Root "extracted"
 $Proj   = Join-Path $Root "siig"
 $SdkInstall = Join-Path $Sdk "out\install\win-amd64"
+$SdkPatches = Join-Path $Root "patches\sdk"
+$SdkStamp   = Join-Path $SdkInstall "spcingene-patches.txt"
+$DlcDir     = Join-Path $Root "dlc"
 
 function Step($m) { Write-Host "`n=== $m ===" }
 function Need($exe, $hint) {
@@ -98,25 +102,41 @@ if ($cv -match 'version (\d+)') { if ([int]$Matches[1] -lt 20) { throw "Clang 20
 Write-Host $cv
 
 # ---------------------------------------------------------------- SDK
-if (-not (Test-Path (Join-Path $SdkInstall "bin\rexglue.exe"))) {
+if (-not (Test-Path (Join-Path $Sdk ".git"))) {
   Step "Fetching ReXGlue SDK $SdkTag"
-  if (-not (Test-Path $Sdk)) {
-    Run git clone --branch $SdkTag --depth 1 --no-recurse-submodules https://github.com/rexglue/rexglue-sdk.git $Sdk
-  }
-  Push-Location $Sdk
-  foreach ($m in "fmt","spdlog","snappy","utfcpp","xxHash","simde","tomlplusplus","cli11","o1heap","inja","libmspack","sdl3","tracy","imgui","FFmpeg") {
-    Run git submodule update --init --depth 1 "thirdparty/$m"
-  }
+  # LF line endings so our patches apply (Git for Windows defaults to CRLF).
+  Run git -c core.autocrlf=false clone --branch $SdkTag --depth 1 --no-recurse-submodules https://github.com/rexglue/rexglue-sdk.git $Sdk
+  Run git -C $Sdk config core.autocrlf false
+}
+Push-Location $Sdk
+foreach ($m in "fmt","spdlog","snappy","utfcpp","xxHash","simde","tomlplusplus","cli11","o1heap","inja","libmspack","sdl3","tracy","imgui","FFmpeg") {
+  if (-not (Test-Path "thirdparty/$m/.git")) { Run git submodule update --init --depth 1 "thirdparty/$m" }
+}
+Pop-Location
+Repair-Symlinks (Join-Path $Sdk "thirdparty\libmspack")
 
-  Pop-Location
-  Repair-Symlinks (Join-Path $Sdk "thirdparty\libmspack")
+# Our SDK fixes (music player, DLC install, Linux thread race). Applied once; the stamp
+# records which versions the installed SDK was built with, so changes trigger a rebuild.
+$patchFiles = @(Get-ChildItem $SdkPatches -Filter *.patch | Sort-Object Name)
+$wantStamp = ($patchFiles | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.Substring(0, 16) + " " + $_.Name }) -join "`n"
+foreach ($p in $patchFiles) {
+  cmd /c "git -C `"$Sdk`" apply --reverse --check `"$($p.FullName)`" 2>nul"
+  if ($LASTEXITCODE -eq 0) { continue }   # already applied
+  Step "Patching ReXGlue SDK: $($p.Name)"
+  # Reset the files this patch touches to pristine LF copies (handles CRLF checkouts).
+  $touched = Select-String -Path $p.FullName -Pattern '^--- a/(.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+  foreach ($t in $touched) { Run git -C $Sdk -c core.autocrlf=false checkout -- $t }
+  Run git -C $Sdk apply --whitespace=nowarn $p.FullName
+}
+$haveStamp = if (Test-Path $SdkStamp) { (Get-Content $SdkStamp -Raw).Trim() } else { "" }
+if (-not (Test-Path (Join-Path $SdkInstall "bin\rexglue.exe")) -or $haveStamp -ne $wantStamp.Trim()) {
+  Step "Building ReXGlue SDK (first time takes a while; updates are quicker)"
   Push-Location $Sdk
-
-  Step "Building ReXGlue SDK (one-off, takes a while)"
   Run cmake --preset win-amd64
   Run cmake --build out/build/win-amd64 --config Release
   Run cmake --install out/build/win-amd64 --config Release
   Pop-Location
+  Set-Content -Path $SdkStamp -Value $wantStamp -Encoding ASCII
 }
 $Rex = Join-Path $SdkInstall "bin\rexglue.exe"
 
@@ -137,6 +157,33 @@ if (-not (Test-Path (Join-Path $Game "default.xex"))) {
   }
   RunPy (Join-Path $Tools "tools\extract_stfs.py") $stfs $Game
   if (-not (Test-Path (Join-Path $Game "default.xex"))) { throw "Extraction didn't produce default.xex - is this the right game package?" }
+}
+
+# ---------------------------------------------------------------- DLC
+# -Dlc may arrive as one "a|b|c" string (powershell -File can't pass arrays).
+$Dlc = @($Dlc | ForEach-Object { $_ -split '\|' } | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
+if ($Dlc.Count -gt 0) {
+  Step "Adding DLC"
+  New-Item -ItemType Directory -Force $DlcDir | Out-Null
+  RunPy -m pip install --quiet --disable-pip-version-check py7zr
+  foreach ($item in $Dlc) {
+    if (-not (Test-Path $item)) { Write-Host "  skipping missing $item"; continue }
+    $src = $item
+    if ($item -match '\.7z$') {
+      $src = Join-Path $Deps ("dlc-unpack\" + [IO.Path]::GetFileNameWithoutExtension($item))
+      if (Test-Path $src) { Remove-Item $src -Recurse -Force }
+      RunPy -c "import py7zr,sys; py7zr.SevenZipFile(sys.argv[1]).extractall(sys.argv[2])" $item $src
+    }
+    # Packages are the extensionless files under ...\00000002\ (or a bare package file).
+    $pkgs = if (Test-Path $src -PathType Leaf) { @(Get-Item $src) } else {
+      @(Get-ChildItem $src -Recurse -File | Where-Object { $_.Directory.Name -eq "00000002" })
+    }
+    foreach ($pkg in $pkgs) {
+      Copy-Item $pkg.FullName (Join-Path $DlcDir $pkg.Name) -Force
+      Write-Host "  added $($pkg.Name)  (from $([IO.Path]::GetFileName($item)))"
+    }
+  }
+  Write-Host "DLC is installed into the game automatically the next time it starts."
 }
 
 # ---------------------------------------------------------------- Recompile + build

@@ -112,8 +112,8 @@ $ToolDefs = @(
 # ------------------------------------------------------------------ form
 $form = New-Object Windows.Forms.Form
 $form.Text = "SPCINGENE Builder"
-$form.Size = New-Object Drawing.Size(860, 800)
-$form.MinimumSize = New-Object Drawing.Size(760, 700)
+$form.Size = New-Object Drawing.Size(860, 910)
+$form.MinimumSize = New-Object Drawing.Size(760, 820)
 $form.StartPosition = "CenterScreen"
 $form.BackColor = $cBack; $form.ForeColor = $cFore; $form.Font = $fUi
 
@@ -154,8 +154,21 @@ $btnBrowse.Anchor = "Top, Right"
 $lblPkg = New-Label "The XBLA .7z, or the extensionless file from 58410A4D\000D0000\ (title 58410A4D)." 14 60 780 22 $fUi $cDim
 $gPkg.Controls.AddRange(@($txtPkg, $btnBrowse, $lblPkg))
 
-# --- 3. build
-$gBuild = New-Group "3.  Build" 16 422 812 270
+# --- 3. DLC
+$gDlc = New-Group "3.  DLC (optional)" 16 422 812 104
+$gDlc.Anchor = "Top, Left, Right"
+$form.Controls.Add($gDlc)
+$lstDlc = New-Object Windows.Forms.ListBox
+$lstDlc.Location = New-Object Drawing.Point(14, 26); $lstDlc.Size = New-Object Drawing.Size(660, 68)
+$lstDlc.Anchor = "Top, Left, Right"; $lstDlc.BackColor = $cPanel; $lstDlc.ForeColor = $cFore
+$lstDlc.BorderStyle = "FixedSingle"; $lstDlc.Font = $fUi; $lstDlc.HorizontalScrollbar = $true
+$btnDlcAdd = New-Button "Add DLC..." 684 24 114 30
+$btnDlcDel = New-Button "Remove" 684 60 114 30
+$btnDlcAdd.Anchor = "Top, Right"; $btnDlcDel.Anchor = "Top, Right"
+$gDlc.Controls.AddRange(@($lstDlc, $btnDlcAdd, $btnDlcDel))
+
+# --- 4. build
+$gBuild = New-Group "4.  Build" 16 534 812 268
 $gBuild.Anchor = "Top, Bottom, Left, Right"
 $form.Controls.Add($gBuild)
 $btnBuild  = New-Button "Build" 14 26 120 32 -Primary
@@ -174,13 +187,13 @@ $log.BackColor = [Drawing.Color]::Black; $log.ForeColor = [Drawing.Color]::FromA
 $log.BorderStyle = "None"; $log.MaxLength = 0
 $gBuild.Controls.AddRange(@($btnBuild, $btnCancel, $lblStage, $bar, $log))
 
-# --- 4. play
-$btnPlayPad = New-Button "Play (controller)" 16 702 160 36 -Primary
-$btnPlayKb  = New-Button "Play (keyboard)" 184 702 150 36
-$btnFolder  = New-Button "Open folder" 342 702 120 36
-$btnLogs    = New-Button "Open logs" 470 702 110 36
+# --- 5. play
+$btnPlayPad = New-Button "Play (controller)" 16 812 160 36 -Primary
+$btnPlayKb  = New-Button "Play (keyboard)" 184 812 150 36
+$btnFolder  = New-Button "Open folder" 342 812 120 36
+$btnLogs    = New-Button "Open logs" 470 812 110 36
 foreach ($b in @($btnPlayPad, $btnPlayKb, $btnFolder, $btnLogs)) { $b.Anchor = "Bottom, Left" }
-$lblKeys = New-Label "Keyboard: Space fire/OK  -  Shift back  -  A/D move  -  Esc pause" 592 704 250 36 $fUi $cDim
+$lblKeys = New-Label "Keyboard: Space fire/OK  -  Shift back  -  A/D move  -  Esc pause" 592 814 250 36 $fUi $cDim
 $lblKeys.Anchor = "Bottom, Left, Right"
 $form.Controls.AddRange(@($btnPlayPad, $btnPlayKb, $btnFolder, $btnLogs, $lblKeys))
 
@@ -195,7 +208,7 @@ function Write-Log($text) {
   $log.AppendText(($text -replace "`r?`n", "`r`n"))
 }
 function Save-Settings {
-  try { @{ Package = $txtPkg.Text } | ConvertTo-Json | Set-Content -Path $Settings -Encoding UTF8 } catch {}
+  try { @{ Package = $txtPkg.Text; Dlc = @($lstDlc.Items | ForEach-Object { [string]$_ }) } | ConvertTo-Json | Set-Content -Path $Settings -Encoding UTF8 } catch {}
 }
 function Update-PlayButtons {
   $have = Test-Path $GameExe
@@ -204,6 +217,7 @@ function Update-PlayButtons {
 function Set-Busy($busy) {
   $btnBuild.Enabled = -not $busy; $btnInstall.Enabled = -not $busy; $btnCheck.Enabled = -not $busy
   $btnBrowse.Enabled = -not $busy; $txtPkg.Enabled = -not $busy
+  $btnDlcAdd.Enabled = -not $busy; $btnDlcDel.Enabled = -not $busy
   $btnCancel.Enabled = $busy
   if ($busy) { $btnPlayPad.Enabled = $false; $btnPlayKb.Enabled = $false } else { Update-PlayButtons }
 }
@@ -367,6 +381,20 @@ $btnBrowse.Add_Click({
   if ($dlg.ShowDialog() -eq "OK") { $txtPkg.Text = $dlg.FileName; Save-Settings }
 })
 
+$btnDlcAdd.Add_Click({
+  $dlg = New-Object Windows.Forms.OpenFileDialog
+  $dlg.Title = "Pick DLC (.7z files or extracted packages) - you can select several"
+  $dlg.Filter = "DLC .7z or package (*.*)|*.*|7-Zip archive (*.7z)|*.7z"
+  $dlg.Multiselect = $true
+  if ($dlg.ShowDialog() -eq "OK") {
+    foreach ($f in $dlg.FileNames) { if (-not $lstDlc.Items.Contains($f)) { [void]$lstDlc.Items.Add($f) } }
+    Save-Settings
+  }
+})
+$btnDlcDel.Add_Click({
+  if ($lstDlc.SelectedIndex -ge 0) { $lstDlc.Items.RemoveAt($lstDlc.SelectedIndex); Save-Settings }
+})
+
 $btnBuild.Add_Click({
   $pkg = $txtPkg.Text.Trim('"', ' ')
   $haveGame = Test-Path (Join-Path $Root "extracted\default.xex")
@@ -385,7 +413,10 @@ $btnBuild.Add_Click({
   $log.Clear()
   Write-Log "Building. The first build compiles the ReXGlue SDK and can take 30-60 minutes; later builds are a few minutes.`n`n"
   $lblStage.Text = "Starting..."; $lblStage.ForeColor = $cFore
-  Start-Task "build" $BuildScript "-Package `"$pkg`""
+  $dlcArgs = ""
+  $dlcList = @($lstDlc.Items | ForEach-Object { [string]$_ } | Where-Object { Test-Path $_ })
+  if ($dlcList.Count -gt 0) { $dlcArgs = " -Dlc `"" + ($dlcList -join "|") + "`"" }
+  Start-Task "build" $BuildScript ("-Package `"$pkg`"" + $dlcArgs)
 })
 
 $btnCancel.Add_Click({
@@ -412,7 +443,11 @@ $form.Add_FormClosing({
 
 $form.Add_Shown({
   if (Test-Path $Settings) {
-    try { $s = Get-Content $Settings -Raw | ConvertFrom-Json; if ($s.Package) { $txtPkg.Text = $s.Package } } catch {}
+    try {
+      $s = Get-Content $Settings -Raw | ConvertFrom-Json
+      if ($s.Package) { $txtPkg.Text = $s.Package }
+      foreach ($d in @($s.Dlc)) { if ($d) { [void]$lstDlc.Items.Add([string]$d) } }
+    } catch {}
   }
   $form.Cursor = "WaitCursor"
   [void](Update-Tools)

@@ -1,0 +1,101 @@
+diff --git a/include/rex/system/xam/content_manager.h b/include/rex/system/xam/content_manager.h
+index 0890be5..319380c 100644
+--- a/include/rex/system/xam/content_manager.h
++++ b/include/rex/system/xam/content_manager.h
+@@ -182,6 +182,8 @@ class ContentManager {
+   // Extracts the package into root_path_/0000000000000000/{title_id}/00000002/{filename}/
+   // and writes a .header file for XAM enumeration.
+   X_RESULT InstallContent(const std::filesystem::path& package_path);
++  // Installs any not-yet-installed packages found under the --dlc_path folder.
++  void InstallPendingDlc();
+ 
+  private:
+   std::filesystem::path ResolvePackageRoot(uint64_t xuid, XContentType content_type,
+diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
+index 1ca9457..0fc9111 100644
+--- a/src/system/xam/content_manager.cpp
++++ b/src/system/xam/content_manager.cpp
+@@ -16,7 +16,12 @@
+ 
+ #include <fmt/format.h>
+ 
++#include <fstream>
++#include <mutex>
++
++#include <rex/cvar.h>
+ #include <rex/filesystem.h>
++#include <rex/logging.h>
+ #include <rex/filesystem/devices/host_path_device.h>
+ #include <rex/filesystem/devices/stfs_container_device.h>
+ #include <rex/string.h>
+@@ -26,10 +31,59 @@
+ #include <rex/system/xfile.h>
+ #include <rex/system/xobject.h>
+ 
++REXCVAR_DEFINE_STRING(dlc_path, "", "Kernel",
++                      "Folder of DLC packages (STFS LIVE/PIRS files, searched recursively) to "
++                      "install the first time the title lists its marketplace content");
++
+ namespace rex {
+ namespace system {
+ namespace xam {
+ 
++namespace {
++// True if the file is an STFS package (LIVE/PIRS/CON) for this title with content type 2.
++bool IsMarketplacePackageFor(const std::filesystem::path& path, uint32_t title_id) {
++  std::ifstream f(path, std::ios::binary);
++  uint8_t h[0x364] = {};
++  if (!f.read(reinterpret_cast<char*>(h), sizeof(h))) return false;
++  bool magic = !std::memcmp(h, "LIVE", 4) || !std::memcmp(h, "PIRS", 4) || !std::memcmp(h, "CON ", 4);
++  auto be32 = [&](size_t o) {
++    return uint32_t(h[o]) << 24 | uint32_t(h[o + 1]) << 16 | uint32_t(h[o + 2]) << 8 | h[o + 3];
++  };
++  return magic && be32(0x344) == uint32_t(XContentType::kMarketplaceContent) &&
++         be32(0x360) == title_id;
++}
++}  // namespace
++
++// Installs packages from --dlc_path that aren't installed yet. Runs once per session.
++void ContentManager::InstallPendingDlc() {
++  static std::once_flag once;
++  std::call_once(once, [this] {
++    std::string dir = REXCVAR_GET(dlc_path);
++    if (dir.empty()) return;
++    std::error_code ec;
++    std::filesystem::path root = rex::to_path(dir);
++    if (!std::filesystem::is_directory(root, ec)) {
++      REXSYS_WARN("dlc_path is not a folder: {}", dir);
++      return;
++    }
++    uint32_t title_id = kernel_state_->title_id();
++    for (auto it = std::filesystem::recursive_directory_iterator(root, ec);
++         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
++      if (!it->is_regular_file(ec) || it->file_size(ec) < 0xB000) continue;
++      if (!IsMarketplacePackageFor(it->path(), title_id)) continue;
++      XCONTENT_AGGREGATE_DATA probe;
++      probe.content_type = XContentType::kMarketplaceContent;
++      probe.title_id = title_id;
++      probe.xuid = 0;
++      probe.set_file_name(rex::path_to_utf8(it->path().filename()));
++      if (std::filesystem::exists(ResolvePackagePath(0, probe))) continue;
++      X_RESULT r = InstallContent(it->path());
++      REXSYS_INFO("DLC install {}: {}", rex::path_to_utf8(it->path().filename()),
++                  r == X_ERROR_SUCCESS ? "ok" : fmt::format("failed ({:08X})", r));
++    }
++  });
++}
++
+ static const char* kThumbnailFileName = "__thumbnail.png";
+ 
+ static const char* kGameUserContentDirName = "profile";
+@@ -145,6 +199,10 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device
+     title_id = kernel_state_->title_id();
+   }
+ 
++  if (content_type == XContentType::kMarketplaceContent) {
++    InstallPendingDlc();  // DLC lands in the shared xuid-0 folder, which callers also list
++  }
++
+   // Search path:
+   // content_root/xuid/title_id/type_name/*
+   auto package_root = ResolvePackageRoot(xuid, content_type, title_id);

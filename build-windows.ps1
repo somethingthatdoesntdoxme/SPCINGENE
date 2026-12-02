@@ -115,18 +115,23 @@ foreach ($m in "fmt","spdlog","snappy","utfcpp","xxHash","simde","tomlplusplus",
 Pop-Location
 Repair-Symlinks (Join-Path $Sdk "thirdparty\libmspack")
 
-# Our SDK fixes (music player, DLC install, Linux thread race). Applied once; the stamp
+# Our SDK fixes (music player, DLC install, saving, Alt+Enter, CAS/FSR filters, Linux thread race). Applied once; the stamp
 # records which versions the installed SDK was built with, so changes trigger a rebuild.
 $patchFiles = @(Get-ChildItem $SdkPatches -Filter *.patch | Sort-Object Name)
 $wantStamp = ($patchFiles | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.Substring(0, 16) + " " + $_.Name }) -join "`n"
-foreach ($p in $patchFiles) {
-  cmd /c "git -C `"$Sdk`" apply --reverse --check `"$($p.FullName)`" 2>nul"
-  if ($LASTEXITCODE -eq 0) { continue }   # already applied
-  Step "Patching ReXGlue SDK: $($p.Name)"
-  # Reset the files this patch touches to pristine LF copies (handles CRLF checkouts).
-  $touched = Select-String -Path $p.FullName -Pattern '^--- a/(.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
-  foreach ($t in $touched) { Run git -C $Sdk -c core.autocrlf=false checkout -- $t }
-  Run git -C $Sdk apply --whitespace=nowarn $p.FullName
+# Patches build on each other (several touch the same files), so whenever the set changes:
+# reset the SDK sources to pristine LF copies, then apply every patch in order.
+$AppliedStamp = Join-Path $Sdk "spcingene-applied.txt"
+$haveApplied = if (Test-Path $AppliedStamp) { (Get-Content $AppliedStamp -Raw).Trim() } else { "" }
+if ($haveApplied -ne $wantStamp.Trim()) {
+  Step "Patching ReXGlue SDK ($($patchFiles.Count) patches)"
+  Run git -C $Sdk -c core.autocrlf=false checkout -- .
+  Run git -C $Sdk clean -fdq -- src include cmake   # files earlier patches added
+  foreach ($p in $patchFiles) {
+    Write-Host "  $($p.Name)"
+    Run git -C $Sdk apply --whitespace=nowarn $p.FullName
+  }
+  Set-Content -Path $AppliedStamp -Value $wantStamp -Encoding ASCII
 }
 $haveStamp = if (Test-Path $SdkStamp) { (Get-Content $SdkStamp -Raw).Trim() } else { "" }
 if (-not (Test-Path (Join-Path $SdkInstall "bin\rexglue.exe")) -or $haveStamp -ne $wantStamp.Trim()) {
@@ -204,6 +209,20 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 Copy-Item (Join-Path $BuildDir "siig.exe") $Out -Force
 Get-ChildItem $BuildDir -Filter *.dll | Copy-Item -Destination $Out -Force
 Get-ChildItem (Join-Path $SdkInstall "bin") -Filter *.dll | Copy-Item -Destination $Out -Force
+# Default display settings (the Builder's Display... button edits these).
+$DisplayToml = Join-Path $Out "display.toml"
+if (-not (Test-Path $DisplayToml)) {
+  Set-Content -Path $DisplayToml -Encoding ASCII -Value @(
+    "# Written by the SPCINGENE Builder (Display settings). Edit here or in the Builder.",
+    "# preset = Desktop",
+    'siig_resolution = "auto"',
+    "siig_auto_scale_max = 4",
+    'present_effect = "cas"',
+    'swap_post_effect = "none"',
+    "vsync = true",
+    "fullscreen = false",
+    "siig_remember_window = true")
+}
 Copy-Item (Join-Path $Root "Play-Controller.bat") $Out -Force
 Copy-Item (Join-Path $Root "Play-Keyboard.bat") $Out -Force
 

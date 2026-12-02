@@ -82,6 +82,28 @@ the original prompts back, add `--siig_show_boot_prompts=true` to the launch fil
 
 Keyboard: Space = A/fire, Shift = B, A/D = move, arrows = d-pad, Esc = Start.
 
+### Display
+
+The game draws 1280x720; the port renders it at a multiple of that and scales it to your
+screen. Pick settings with the Builder's **Display...** button, or edit
+`SpaceInvadersIG\display.toml`:
+
+| Setting | Options |
+| --- | --- |
+| Preset | Desktop, Handheld (Steam Deck, Legion Go S), Low power (N100 and similar), Custom |
+| Internal resolution (`siig_resolution`) | `auto` (default), `1`-`4`. Auto picks 2x on 1080p and 1440p screens, 3x on 4K |
+| Scaling filter (`present_effect`) | `bilinear`, `cas` (sharpening; default), `fsr` (upscaling, best at 1x) |
+| Anti-aliasing (`swap_post_effect`) | `none`, `fxaa`, `fxaa_extreme` |
+| `fullscreen`, `vsync`, `siig_remember_window` | `true` / `false` |
+
+In game, **Alt+Enter** or **F11** switches fullscreen. The window opens at about 5/6 of your
+screen height the first time and remembers its size after that (`window.toml`; the Builder's
+"Reset size" deletes it). On Linux (Vulkan), Auto stops at 2x unless you set
+`siig_auto_scale_max`, because some Vulkan drivers can't allocate the 3x buffers.
+
+**Music mode** opens and shows "There are no playlists", as a 360 with no music would. Playing
+stages from your own music is planned (see the modern features plan).
+
 ## What it took (beyond `rexglue init` + `codegen`)
 
 - **setjmp/longjmp** (`setjmp_address`/`longjmp_address` in the manifest). The game's
@@ -99,8 +121,8 @@ Keyboard: Space = A/fire, Shift = B, A/D = move, arrows = d-pad, Esc = Start.
 
 ## Music and DLC (SDK patches)
 
-The build applies the patches in `patches/sdk/` to the ReXGlue SDK and rebuilds it when they
-change:
+The build applies the patches in `patches/sdk/` to the ReXGlue SDK, in order, and rebuilds it
+when they change:
 
 - **`0002-xmp-title-playlist-music`:** the soundtrack. The game doesn't play its BGM itself.
   It registers each WMA track in `Media\BGM` as a playlist for the Xbox's system music player
@@ -116,6 +138,15 @@ change:
   with a bare "no more files" result, where the 360 returns "function failed" with
   "no more files" as the extended error. The game read that as a broken storage device, so it
   never got as far as creating a save and kept asking for a storage device.
+- **`0005-alt-enter-on-windows`:** Windows sends Alt+Enter as a "system key" the SDK ignored;
+  the patch passes it to the game so it can toggle fullscreen.
+- **`0006-builtin-cas-fsr`:** the CAS and FSR 1 output filters. Their shaders are already
+  compiled into the SDK but were only switched on with the full FidelityFX SDK (a big download
+  whose build needs a Windows-only tool). The patch switches them on without it.
+- **`0007-music-mode-playlist-enumerator`:** Music mode crashed. The game lists your music
+  playlists through `XamCreateEnumeratorHandle` and XMP message `0x00070025`, which were a stub
+  returning an error and missing. The game then used a junk size from the failed call. Both
+  now report an empty playlist list.
 - **`0001-posix-suspended-thread-race`:** Linux/Steam Deck only (see below).
 
 On top of that, `siig/src/save_hooks.cpp` (game-specific) answers the boot flow's

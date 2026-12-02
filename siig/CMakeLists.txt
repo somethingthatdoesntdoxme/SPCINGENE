@@ -14,6 +14,7 @@ include(generated/rexglue.cmake)
 set(SIIG_SOURCES
     src/main.cpp
     src/save_hooks.cpp
+    src/display.cpp
 )
 
 if(WIN32)
@@ -23,3 +24,8 @@ else()
 endif()
 
 rexglue_setup_target(siig)
+
+if(NOT WIN32)
+    find_package(X11 REQUIRED)
+    target_link_libraries(siig PRIVATE X11::X11)
+endif()

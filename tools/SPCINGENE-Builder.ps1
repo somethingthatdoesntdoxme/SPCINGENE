@@ -109,6 +109,8 @@ $ToolDefs = @(
       else { @($false, "not found") } } }
 )
 
+. (Join-Path $PSScriptRoot "SPCINGENE-Display.ps1")   # Show-DisplaySettings
+
 # ------------------------------------------------------------------ form
 $form = New-Object Windows.Forms.Form
 $form.Text = "SPCINGENE Builder"
@@ -190,12 +192,13 @@ $gBuild.Controls.AddRange(@($btnBuild, $btnCancel, $lblStage, $bar, $log))
 # --- 5. play
 $btnPlayPad = New-Button "Play (controller)" 16 812 160 36 -Primary
 $btnPlayKb  = New-Button "Play (keyboard)" 184 812 150 36
-$btnFolder  = New-Button "Open folder" 342 812 120 36
-$btnLogs    = New-Button "Open logs" 470 812 110 36
-foreach ($b in @($btnPlayPad, $btnPlayKb, $btnFolder, $btnLogs)) { $b.Anchor = "Bottom, Left" }
-$lblKeys = New-Label "Keyboard: Space fire/OK  -  Shift back  -  A/D move  -  Esc pause" 592 814 250 36 $fUi $cDim
+$btnDisplay = New-Button "Display..." 342 812 110 36
+$btnFolder  = New-Button "Open folder" 460 812 114 36
+$btnLogs    = New-Button "Open logs" 582 812 100 36
+foreach ($b in @($btnPlayPad, $btnPlayKb, $btnDisplay, $btnFolder, $btnLogs)) { $b.Anchor = "Bottom, Left" }
+$lblKeys = New-Label "Keys: Space fire/OK, Shift back, A/D move, Esc pause, Alt+Enter fullscreen" 690 810 150 42 $fUi $cDim
 $lblKeys.Anchor = "Bottom, Left, Right"
-$form.Controls.AddRange(@($btnPlayPad, $btnPlayKb, $btnFolder, $btnLogs, $lblKeys))
+$form.Controls.AddRange(@($btnPlayPad, $btnPlayKb, $btnDisplay, $btnFolder, $btnLogs, $lblKeys))
 
 # ------------------------------------------------------------------ state + helpers
 $script:Proc    = $null     # running child process (install or build)
@@ -428,6 +431,7 @@ $btnCancel.Add_Click({
 
 $btnPlayPad.Add_Click({ Start-Process (Join-Path $OutDir "Play-Controller.bat") -WorkingDirectory $OutDir })
 $btnPlayKb.Add_Click({ Start-Process (Join-Path $OutDir "Play-Keyboard.bat") -WorkingDirectory $OutDir })
+$btnDisplay.Add_Click({ Show-DisplaySettings $OutDir })
 $btnFolder.Add_Click({ Start-Process explorer.exe $Root })
 $btnLogs.Add_Click({ Start-Process explorer.exe $LogDir })
 

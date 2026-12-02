@@ -16,6 +16,17 @@ class SiigApp : public rex::ReXApp {
         PPCImageConfig));
   }
 
+  // Display settings (src/display.cpp).
+  void OnPostInitLogging() override;
+  void OnPreSetup(rex::RuntimeConfig& config) override;
+  void OnShutdown() override;
+  void OnKeyDown(rex::ui::KeyEvent& e) override;
+  void OnResize(rex::ui::UISetupEvent& e) override;
+
+  // Last windowed (not fullscreen) size, saved to window.toml on exit.
+  uint32_t windowed_width_ = 0;
+  uint32_t windowed_height_ = 0;
+
   // Override virtual hooks for customization:
   // void OnPostInitLogging() override {}
   // void OnPreSetup(rex::RuntimeConfig& config) override {}

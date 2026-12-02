@@ -1,0 +1,18 @@
+diff --git a/src/ui/window_win.cpp b/src/ui/window_win.cpp
+index 09c44a3..5192a85 100644
+--- a/src/ui/window_win.cpp
++++ b/src/ui/window_win.cpp
+@@ -975,6 +975,13 @@ bool Win32Window::HandleKeyboard(UINT message, WPARAM wParam, LPARAM lParam,
+     case WM_KEYUP:
+       OnKeyUp(e, destruction_receiver);
+       break;
++    case WM_SYSKEYDOWN:
++      // Alt+Enter arrives as a system key; pass it on so apps can toggle fullscreen.
++      // Everything else (Alt+F4, Alt+Space) keeps the default handling.
++      if (wParam == VK_RETURN) {
++        OnKeyDown(e, destruction_receiver);
++      }
++      break;
+     case WM_CHAR:
+       OnKeyChar(e, destruction_receiver);
+       break;

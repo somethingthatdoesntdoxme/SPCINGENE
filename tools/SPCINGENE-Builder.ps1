@@ -454,6 +454,21 @@ $form.Add_Shown({
   $form.Cursor = "Default"
   Update-PlayButtons
   if (Test-Path $GameExe) { $lblStage.Text = "Already built - hit Play, or Build again to rebuild."; $lblStage.ForeColor = $cGood }
+  # Report a self-update that just happened (written by SPCINGENE-Update.ps1).
+  $upd = Join-Path $PSScriptRoot "update-status.json"
+  if (Test-Path $upd) {
+    try {
+      $u = Get-Content $upd -Raw | ConvertFrom-Json
+      Write-Log ("Updated to {0}: {1}`n" -f $u.To, $u.Message)
+      if ($u.NeedsRebuild -and (Test-Path $GameExe)) {
+        $lblStage.Text = "Updated ($($u.To)) - press Build to apply the changes."
+        $lblStage.ForeColor = [Drawing.Color]::FromArgb(255, 200, 80)
+      } elseif ($u.Updated) {
+        $lblStage.Text = "Updated to $($u.To): $($u.Message)"
+      }
+    } catch {}
+    Remove-Item $upd -Force -ErrorAction SilentlyContinue
+  }
 })
 
 [void]$form.ShowDialog()

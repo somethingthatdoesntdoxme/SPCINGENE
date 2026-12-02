@@ -10,3 +10,8 @@ siig/out/
 SpaceInvadersIG/
 logs/
 tools/builder-settings.json
+dlc/
+userdata/
+local-changes-backup/
+tools/update-status.json
+tools/disable-auto-update

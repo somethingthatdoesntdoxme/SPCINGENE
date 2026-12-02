@@ -39,6 +39,23 @@ Double-click **`SPCINGENE Builder.bat`**. It opens a window that:
 Logs are saved in `logs\`. If a build fails, fix the cause and press Build again. It carries
 on from where it stopped.
 
+### Automatic updates
+
+Every time you open `SPCINGENE Builder.bat`, it first updates itself and the project from
+this GitHub repo. A small "checking for updates" box shows while it does.
+
+- The repo is private, so the first update shows a **Sign in to GitHub** window from Git
+  Credential Manager. After that it's remembered and updates are silent.
+- The first time, a folder downloaded as a zip is turned into a git checkout.
+- Only repo files change. Your game files, SDK, builds, DLC, saves, logs and settings are
+  never touched. If you've edited repo files yourself, they're copied to
+  `local-changes-backup\<date>\` first.
+- If an update changes anything that needs a rebuild, the Builder says so. Press **Build** and
+  it rebuilds only what changed.
+- Offline, no git, or sign-in cancelled? The Builder just opens as it is.
+- To switch updates off, create an empty file called `tools\disable-auto-update`. The log is
+  `logs\update.log`.
+
 ### Command line
 
 ```

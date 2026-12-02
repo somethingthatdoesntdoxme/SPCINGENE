@@ -6,6 +6,10 @@
 
 #include <rex/rex_app.h>
 
+#include <memory>
+
+#include "overlay.h"
+
 class SiigApp : public rex::ReXApp {
  public:
   using rex::ReXApp::ReXApp;
@@ -22,6 +26,11 @@ class SiigApp : public rex::ReXApp {
   void OnShutdown() override;
   void OnKeyDown(rex::ui::KeyEvent& e) override;
   void OnResize(rex::ui::UISetupEvent& e) override;
+
+  // In-game settings menu + frame counter (src/overlay.cpp, wired up in display.cpp).
+  void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override;
+  void OnPostSetup() override;
+  std::unique_ptr<siig::Overlay> overlay_;
 
   // Last windowed (not fullscreen) size, saved to window.toml on exit.
   uint32_t windowed_width_ = 0;

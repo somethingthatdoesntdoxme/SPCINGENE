@@ -15,6 +15,7 @@ set(SIIG_SOURCES
     src/main.cpp
     src/save_hooks.cpp
     src/display.cpp
+    src/overlay.cpp
 )
 
 if(WIN32)

@@ -16,11 +16,18 @@
 
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
+#include <rex/hook.h>
+#include <rex/input/input.h>
+#include <rex/input/input_system.h>
+#include <rex/runtime.h>
+#include <rex/ui/imgui_drawer.h>
 #include <rex/logging.h>
 #include <rex/ui/keybinds.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/virtual_key.h>
 #include <rex/ui/window.h>
+
+#include <imgui.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -45,6 +52,11 @@ REXCVAR_DEFINE_STRING(siig_resolution, "auto", "SIIG",
 REXCVAR_DEFINE_INT32(siig_auto_scale_max, 4, "SIIG",
                      "Highest scale 'auto' may pick (1 keeps weak GPUs at native 720p)")
     .range(1, 4)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(siig_fast_render_targets, false, "SIIG",
+                    "Use host render targets (faster on weak GPUs). On Intel + D3D12 the runtime "
+                    "otherwise picks the slower, more accurate ROV path")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(siig_remember_window, true, "SIIG",
@@ -134,6 +146,13 @@ void SiigApp::OnPreSetup(rex::RuntimeConfig& config) {
   REXLOG_INFO("display: screen {}x{}, resolution={} -> {}x internal ({}x{})", display.width,
               display.height, res, scale, 1280 * scale, 720 * scale);
 
+  // Performance: lighter render-target emulation (Low power preset).
+  if (REXCVAR_GET(siig_fast_render_targets)) {
+    SetFlag("render_target_path_d3d12", "rtv");
+    SetFlag("render_target_path_vulkan", "fbo");
+    REXLOG_INFO("display: fast render targets on");
+  }
+
   // First-run window size: 16:9, about 5/6 of the screen height, in logical
   // pixels (Windows scales windows by the desktop DPI setting).
   if (rex::cvar::Query<int32_t>("window_width") == 0 &&
@@ -147,16 +166,91 @@ void SiigApp::OnPreSetup(rex::RuntimeConfig& config) {
 }
 
 void SiigApp::OnKeyDown(rex::ui::KeyEvent& e) {
-  bool alt_enter = e.virtual_key() == rex::ui::VirtualKey::kReturn && e.is_alt_pressed();
-  bool f11 = e.virtual_key() == rex::ui::VirtualKey::kF11;
-  if ((alt_enter || f11) && !e.prev_state() && window()) {
+  using rex::ui::VirtualKey;
+  const VirtualKey key = e.virtual_key();
+  const bool repeat = e.prev_state();
+  bool alt_enter = key == VirtualKey::kReturn && e.is_alt_pressed();
+  if ((alt_enter || key == VirtualKey::kF11) && !repeat && window()) {
     window()->SetFullscreen(!window()->IsFullscreen());
     REXLOG_INFO("display: fullscreen {}", window()->IsFullscreen() ? "on" : "off");
     e.set_handled(true);
     return;
   }
+  if (overlay_) {
+    if (key == VirtualKey::kF1 && !repeat) {
+      overlay_->ToggleMenu();
+      e.set_handled(true);
+      return;
+    }
+    if (key == VirtualKey::kF2 && !repeat) {
+      rex::cvar::SetFlagByName("siig_show_fps",
+                               rex::cvar::Query<bool>("siig_show_fps") ? "false" : "true");
+      e.set_handled(true);
+      return;
+    }
+    if (key == VirtualKey::kF5 && !repeat) {
+      siig::StartBenchmark(60);
+      e.set_handled(true);
+      return;
+    }
+    if (overlay_->menu_open()) {
+      using K = siig::Overlay::Key;
+      switch (key) {
+        case VirtualKey::kUp: overlay_->HandleKey(K::kUp, true); break;
+        case VirtualKey::kDown: overlay_->HandleKey(K::kDown, true); break;
+        case VirtualKey::kLeft: overlay_->HandleKey(K::kLeft, true); break;
+        case VirtualKey::kRight: overlay_->HandleKey(K::kRight, true); break;
+        case VirtualKey::kReturn:
+        case VirtualKey::kSpace: overlay_->HandleKey(K::kAccept, true); break;
+        case VirtualKey::kEscape:
+        case VirtualKey::kBack:
+        case VirtualKey::kShift:
+        case VirtualKey::kLShift:
+        case VirtualKey::kRShift: overlay_->HandleKey(K::kBack, true); break;
+        default: break;
+      }
+      e.set_handled(true);
+      return;
+    }
+  }
   rex::ui::ProcessKeyEvent(e);  // what ReXApp::OnKeyDown does (it is private)
 }
+
+// ---------------------------------------------------------------- overlay wiring
+
+namespace {
+rex::input::InputSystem* g_input = nullptr;
+
+bool ReadPad(uint16_t* buttons, int16_t* lx, int16_t* ly) {
+  if (!g_input) return false;
+  rex::input::X_INPUT_STATE state{};
+  if (g_input->GetState(0, &state) != 0) return false;  // X_ERROR_SUCCESS
+  *buttons = state.gamepad.buttons;
+  *lx = state.gamepad.thumb_lx;
+  *ly = state.gamepad.thumb_ly;
+  return true;
+}
+}  // namespace
+
+void SiigApp::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
+  overlay_ = std::make_unique<siig::Overlay>(drawer, window());
+  overlay_->set_pad_reader(&ReadPad);
+}
+
+void SiigApp::OnPostSetup() {
+  // Replace ReXApp's input gate: the game gets no input while our menu is open, except
+  // for the menu's own controller reads. Otherwise keep ReXApp's rule (no game input
+  // while the mouse is over an ImGui window).
+  g_input = static_cast<rex::input::InputSystem*>(runtime()->input_system());
+  if (!g_input) return;
+  auto* drawer = imgui_drawer();
+  g_input->SetActiveCallback([this, drawer]() {
+    if (siig::MenuIsReadingInput()) return true;
+    if (overlay_ && overlay_->menu_open()) return false;
+    return !(drawer && drawer->GetIO().WantCaptureMouse);
+  });
+}
+
 
 void SiigApp::OnResize(rex::ui::UISetupEvent& e) {
   (void)e;

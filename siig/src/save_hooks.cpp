@@ -71,5 +71,14 @@ REX_HOOK_RAW(sub_82198618) {
   REX_STORE_U32(kPromptAnswer, answer);
   REX_STORE_U8(dialog + kDialogAnsweredOffset, 1);
   REX_STORE_U8(kPromptClosed, 1);
+  // Release the prompt's text objects so the box never draws for its last frames.
+  const uint32_t saved_r3 = ctx.r3.u32;
+  for (uint32_t slot : {128u, 136u, 140u, 144u}) {
+    ctx.r3.u64 = dialog + slot;
+    ctx.r4.u64 = 0;
+    sub_8219B420(ctx, base);
+  }
+  ctx.r3.u64 = saved_r3;
+  REX_STORE_U32(dialog + 8, 0);  // dialog type 0 = no options (what its reset sets)
   REXKRNL_INFO("SIIG: auto-answered boot prompt {} with option {}", prompt, answer);
 }

@@ -101,6 +101,19 @@ screen height the first time and remembers its size after that (`window.toml`; t
 "Reset size" deletes it). On Linux (Vulkan), Auto stops at 2x unless you set
 `siig_auto_scale_max`, because some Vulkan drivers can't allocate the 3x buffers.
 
+**In game:** **F1** (or **Back+Start** on a pad) opens a settings menu with the same options,
+usable with keyboard or pad; the game gets no input while it's open. Fullscreen, vsync and
+the frame counter apply at once, the rest next time you start the game. **F2** shows the
+frame counter. **F5** (or "Benchmark" in the menu) records 60 seconds of play, then shows the
+average fps, 1% low and worst frame, and adds a line to `logs\benchmark.txt`, which is handy
+for comparing presets on a handheld or a mini PC.
+
+The **Low power** and **Handheld** presets also switch on `siig_fast_render_targets`, the
+lighter way of emulating the 360's video memory. It mainly matters on Intel graphics under
+Windows (an N100, say), where the runtime otherwise picks the slower, more accurate path. If
+something draws wrong on that preset, switch the preset to Custom and turn it back off in
+`display.toml`.
+
 **Music mode** opens and shows "There are no playlists", as a 360 with no music would. Playing
 stages from your own music is planned (see the modern features plan).
 
@@ -147,11 +160,15 @@ when they change:
   playlists through `XamCreateEnumeratorHandle` and XMP message `0x00070025`, which were a stub
   returning an error and missing. The game then used a junk size from the failed call. Both
   now report an empty playlist list.
+- **`0008-guest-swap-counter`:** counts the frames the game presents (`VdSwap`), for the
+  frame counter and benchmark.
 - **`0001-posix-suspended-thread-race`:** Linux/Steam Deck only (see below).
 
 On top of that, `siig/src/save_hooks.cpp` (game-specific) answers the boot flow's
 LIVE/storage/new-save prompts automatically. It hooks the prompt function `sub_82198618` and
-completes each prompt as if the player had picked the sensible option.
+completes each prompt as if the player had picked the sensible option, and releases the
+prompt's text so only the empty "Information" box (the same one "Loading data..." uses) shows
+for its last few frames.
 
 The launch files run the game with `--dlc_path=dlc` and `--user_data_root=userdata`, so saves,
 DLC and the shader cache all stay inside this folder.

@@ -36,6 +36,25 @@ function Need($exe, $hint) {
 }
 function Run { param([string]$exe) & $exe @args; if ($LASTEXITCODE -ne 0) { throw "'$exe $args' failed ($LASTEXITCODE)" } }
 
+# Git symlinks check out on Windows as tiny text files holding the target path.
+# Replace each one with a copy of the real file. Paths are built absolute on purpose:
+# .NET's GetFullPath resolves relative paths against the process folder, not PowerShell's location.
+function Repair-Symlinks([string]$repo) {
+  $links = git -C $repo ls-files -s | Where-Object { $_ -match '^120000 ' }
+  $fixed = 0
+  foreach ($entry in $links) {
+    $rel  = ($entry -split "`t", 2)[1]
+    $file = Join-Path $repo ($rel -replace '/', '\')
+    $stub = (Get-Content -LiteralPath $file -Raw).Trim()
+    if ($stub -notmatch '^[\w./\\-]+$' -or $stub.Length -gt 260) { continue }   # already real content
+    $src = [IO.Path]::GetFullPath((Join-Path (Split-Path $file -Parent) ($stub -replace '/', '\')))
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "Symlink $rel points to missing $src" }
+    Copy-Item -LiteralPath $src -Destination $file -Force
+    $fixed++
+  }
+  Write-Host "Materialised $fixed symlinked file(s) in $repo"
+}
+
 # Pick up tools installed since this window/app was opened (winget updates the registry, not running processes).
 $env:PATH = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
 
@@ -89,18 +108,9 @@ if (-not (Test-Path (Join-Path $SdkInstall "bin\rexglue.exe"))) {
     Run git submodule update --init --depth 1 "thirdparty/$m"
   }
 
-  # libmspack ships git symlinks that check out as text stubs on Windows; materialise them.
-  Push-Location "thirdparty\libmspack"
-  git ls-files -s | ForEach-Object {
-    $parts = $_ -split '\s+', 4
-    if ($parts[0] -eq "120000") {
-      $f = $parts[3]
-      $target = (Get-Content $f -Raw).Trim()
-      $src = [IO.Path]::GetFullPath((Join-Path (Split-Path $f -Parent) $target))
-      if (Test-Path $src -PathType Leaf) { Copy-Item $src $f -Force }
-    }
-  }
   Pop-Location
+  Repair-Symlinks (Join-Path $Sdk "thirdparty\libmspack")
+  Push-Location $Sdk
 
   Step "Building ReXGlue SDK (one-off, takes a while)"
   Run cmake --preset win-amd64

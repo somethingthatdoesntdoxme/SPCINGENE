@@ -88,7 +88,8 @@ std::string Step(const std::array<Choice, N>& list, const std::string& v, int di
 }
 
 enum Item {
-  kPreset, kResolution, kFilter, kAntiAlias, kFullscreen, kVsync, kFps, kBench, kClose, kCount
+  kPreset, kResolution, kFilter, kAntiAlias, kFullscreen, kVsync, kFps, kBench, kQuit, kClose,
+  kCount
 };
 
 std::filesystem::path DisplayToml() {
@@ -315,7 +316,7 @@ int64_t NowMs() {
 void Overlay::HandleKey(Key key, bool from_keyboard) {
   if (!menu_open_) return;
   if (from_keyboard) last_key_ms_ = NowMs();
-  bool close = false;
+  bool close = false, quit = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     switch (key) {
@@ -326,6 +327,9 @@ void Overlay::HandleKey(Key key, bool from_keyboard) {
       case Key::kAccept:
         if (selected_ == kClose) {
           close = true;
+        } else if (selected_ == kQuit) {
+          close = true;
+          quit = true;
         } else if (selected_ == kBench) {
           StartBenchmark(60);
           close = true;
@@ -337,6 +341,11 @@ void Overlay::HandleKey(Key key, bool from_keyboard) {
     }
   }
   if (close) ToggleMenu();
+  if (quit) {
+    // Closing the window shuts the game down cleanly (saves the window size too).
+    auto* w = window_;
+    w->app_context().CallInUIThreadDeferred([w]() { w->RequestClose(); });
+  }
 }
 
 void Overlay::PollPad() {
@@ -488,6 +497,7 @@ void Overlay::DrawMenu(ImGuiIO& io, float scale) {
       {"Vsync", on(s.vsync), false},
       {"Frame counter", on(s.show_fps), false},
       {"Benchmark (60 s)", "Start", false},
+      {"Quit game", "", false},
       {"Close", "", false},
   };
   bool any_restart = s.fast_render_targets != saved_.fast_render_targets ||
@@ -495,7 +505,7 @@ void Overlay::DrawMenu(ImGuiIO& io, float scale) {
   for (int i = 0; i < kCount; ++i) {
     bool sel = i == selected_;
     ImVec4 col = sel ? ImVec4(1, 1, 1, 1) : ImVec4(0.65f, 0.65f, 0.65f, 1);
-    if (i == kClose) ImGui::Separator();
+    if (i == kQuit) ImGui::Separator();
     ImGui::TextColored(col, "%s %s", sel ? ">" : " ", rows[i].name);
     if (!rows[i].value.empty()) {
       ImGui::SameLine(200 * scale);

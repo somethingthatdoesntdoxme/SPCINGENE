@@ -1,0 +1,9 @@
+# Build environment for build-linux.sh on SteamOS (or any distro without Clang 20+).
+# Ubuntu 24.04: Clang 20 in its own repos, glibc 2.39 (works on current SteamOS and Batocera).
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      clang-20 lld-20 cmake ninja-build git ca-certificates python3 python3-venv python3-pip \
+      patchelf pkg-config rsync file \
+      libgtk-3-dev libx11-dev libx11-xcb-dev libxcb1-dev libasound2-dev libpulse-dev \
+      libvulkan-dev libwayland-dev libxkbcommon-dev libudev-dev libdbus-1-dev \
+    && rm -rf /var/lib/apt/lists/*

@@ -101,6 +101,16 @@ $cv = (& clang --version | Select-Object -First 1)
 if ($cv -match 'version (\d+)') { if ([int]$Matches[1] -lt 20) { throw "Clang 20+ needed, found: $cv" } }
 Write-Host $cv
 
+# Parallel compile jobs: the generated C++ files are huge, so allow ~2.5 GB of RAM per job
+# (stops 8-16 GB machines running out of memory). cmake --build reads this variable.
+if (-not $env:CMAKE_BUILD_PARALLEL_LEVEL) {
+  # Total RAM minus 4 GB for Windows and the rest (Windows' "free" figure leaves out the file cache).
+  $totalGb = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB
+  $jobs = [Math]::Max(1, [Math]::Min([Environment]::ProcessorCount, [int][Math]::Floor(($totalGb - 4) / 2.5)))
+  $env:CMAKE_BUILD_PARALLEL_LEVEL = "$jobs"
+}
+Write-Host "Using $($env:CMAKE_BUILD_PARALLEL_LEVEL) parallel compile jobs (set CMAKE_BUILD_PARALLEL_LEVEL to change)."
+
 # ---------------------------------------------------------------- SDK
 if (-not (Test-Path (Join-Path $Sdk ".git"))) {
   Step "Fetching ReXGlue SDK $SdkTag"

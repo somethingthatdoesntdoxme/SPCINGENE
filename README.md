@@ -101,7 +101,8 @@ screen height the first time and remembers its size after that (`window.toml`; t
 "Reset size" deletes it). On Linux (Vulkan), Auto stops at 2x unless you set
 `siig_auto_scale_max`, because some Vulkan drivers can't allocate the 3x buffers.
 
-**In game:** **F1** (or **Back+Start** on a pad) opens a settings menu with the same options,
+**In game:** **F1** (or **Back+Start** on a pad) opens a settings menu with the same options
+plus Benchmark and Quit game,
 usable with keyboard or pad; the game gets no input while it's open. Fullscreen, vsync and
 the frame counter apply at once, the rest next time you start the game. **F2** shows the
 frame counter. **F5** (or "Benchmark" in the menu) records 60 seconds of play, then shows the
@@ -116,6 +117,46 @@ something draws wrong on that preset, switch the preset to Custom and turn it ba
 
 **Music mode** opens and shows "There are no playlists", as a 360 with no music would. Playing
 stages from your own music is planned (see the modern features plan).
+
+## Build on Linux (Steam Deck, Legion Go S, desktop)
+
+```sh
+git clone https://github.com/somethingthatdoesntdoxme/SPCINGENE.git && cd SPCINGENE
+./build-linux.sh --package ~/Downloads/game.7z --dlc ~/Downloads/dlc1.7z --dlc ~/Downloads/dlc2.7z
+```
+
+On **SteamOS** run that from Desktop Mode (Konsole). SteamOS has no compilers, so the script
+builds inside an Ubuntu 24.04 container using podman (part of SteamOS), downloading about
+1.5 GB the first time. Nothing gets installed on the system itself. Then it:
+
+- adds **Space Invaders Infinity Gene** to Steam (it shows under Non-Steam in Game Mode) and
+  to the desktop menu;
+- sets the **Handheld** preset (native 720p + FSR, fullscreen).
+
+On other distros it builds natively if Clang 20+, CMake, Ninja, patchelf and the GTK3/X11/ALSA/
+PulseAudio dev packages are there (the script prints the install command if not), or in a
+container with `--container`.
+
+Compile jobs are capped by free RAM (about 2.5 GB each) so 16 GB handhelds don't run out of
+memory; override with `--jobs N`.
+
+The result is **`SpaceInvadersIG-linux/`**, a self-contained folder: the game, the libraries
+it needs (not the system ones like graphics drivers), your game data, DLC and saves.
+`play-controller.sh` and `play-keyboard.sh` start it. Copy the folder to another x86-64 Linux
+machine and it runs there too. It needs glibc 2.38 or newer (current SteamOS and Batocera have that).
+
+### Batocera (e.g. an N100 mini PC)
+
+Build on the Deck or a Linux PC, copy `SpaceInvadersIG-linux` to the Batocera share
+(`\\BATOCERA\share\roms\ports\`), then on Batocera (F1 > Applications > xterm, or SSH):
+
+```sh
+bash /userdata/roms/ports/SpaceInvadersIG-linux/install-batocera.sh
+```
+
+It appears under **Ports**. Back+Start opens the settings menu (pick the **Low power** preset on
+an N100; "Quit game" is in there too), and Hotkey+Start quits. LibreELEC/Kodi support is
+planned (it has no desktop to run on yet).
 
 ## What it took (beyond `rexglue init` + `codegen`)
 
